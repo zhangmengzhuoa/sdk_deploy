@@ -354,7 +354,7 @@ jobs:
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
           S10_PAYLOAD_3de9225ed5bf
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_db79e95fe871'
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_900d4f01a389'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -371,7 +371,7 @@ jobs:
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
                      HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
                      HERE / "serialized-dds.patch", HERE / "json-forward.patch",
-                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch"]
+                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch"]
           
           
           def digest(path):
@@ -410,7 +410,7 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_db79e95fe871
+          S10_PAYLOAD_900d4f01a389
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -3096,6 +3096,37 @@ jobs:
              "${S10_ROOT}/run_policy/s10_policy_runner.cpp"
              ${S10_STATE_SOURCES} ${S10_COMMAND_SOURCES} ${S10_GAMEPAD_SOURCES}
           S10_PAYLOAD_dbff70bb6bce
+          cat > /tmp/s10-tools/core-priority.patch <<'S10_PAYLOAD_4a9b2fa4302c'
+          diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
+          --- a/src/drdds/CMakeLists.txt
+          +++ b/src/drdds/CMakeLists.txt
+          @@ -40,6 +40,13 @@
+             drdds_order_messages(MSG_FILES ${MSG_FILES})
+           endif()
+           
+          +# Define the unchanged SDK core first so Make may schedule its C++ header
+          +# prerequisite and compilation before the remaining independent backends.
+          +option(S10_PIPELINE_BUILD "Compile the sibling SDK core after ROS C++ headers" OFF)
+          +if(S10_PIPELINE_BUILD)
+          +  include(cmake/s10_core.cmake)
+          +endif()
+          +
+           rosidl_generate_interfaces(${PROJECT_NAME}
+             ${MSG_FILES}
+             ${SRV_FILES}
+          @@ -50,11 +57,6 @@
+             drdds_batch_generated(${PROJECT_NAME})
+           endif()
+           
+          -option(S10_PIPELINE_BUILD "Compile the sibling SDK core after ROS C++ headers" OFF)
+          -if(S10_PIPELINE_BUILD)
+          -  include(cmake/s10_core.cmake)
+          -endif()
+          -
+           ament_export_dependencies(rosidl_default_runtime)
+           if(S10_PIPELINE_BUILD)
+             ament_package(CONFIG_EXTRAS "cmake/s10_core-config.cmake")
+          S10_PAYLOAD_4a9b2fa4302c
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
