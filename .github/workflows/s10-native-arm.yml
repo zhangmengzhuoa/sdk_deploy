@@ -7,7 +7,7 @@ on:
         type: boolean
         default: true
       profile_compile:
-        description: Diagnose compiler CPU usage instead of repeating ROS regression
+        description: Diagnose main compiler phases instead of repeating ROS regression
         type: boolean
         default: false
 permissions:
@@ -3038,6 +3038,52 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           S10_PAYLOAD_c1cf79914f46
+          cat > /tmp/s10-tools/profile_main_phase.py <<'S10_PAYLOAD_fb5db9a12400'
+          """Record compiler phases for main.cpp only; diagnostic timings are instrumented."""
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import subprocess
+          import sys
+          import time
+          
+          def main():
+              original = sys.argv[1:]
+              if not original:
+                  raise SystemExit("compiler command required")
+              source = original[original.index("-c") + 1] if "-c" in original else None
+              phases = bool(source and Path(source).name == "main.cpp")
+              args = original + (["-ftime-report"] if phases else [])
+              root = Path(os.environ["S10_COMPILE_PROFILE_DIR"])
+              root.mkdir(mode=0o700, parents=True, exist_ok=True)
+              start = time.perf_counter()
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              completed = subprocess.run(args, stderr=subprocess.PIPE) if phases else subprocess.run(args)
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              report = None
+              if phases:
+                  report = "main-compiler-phases.log"
+                  (root / report).write_bytes(completed.stderr)
+                  sys.stderr.buffer.write(completed.stderr)
+                  sys.stderr.buffer.flush()
+              row = {"scope": "Compiler phase diagnostic; never an acceptance timing",
+                     "source": source, "original_argv": original, "actual_argv": args,
+                     "reporting_flag_added": phases, "phase_report": report,
+                     "exit_code": completed.returncode,
+                     "wall_s": time.perf_counter() - start,
+                     "user_s": after.ru_utime - before.ru_utime,
+                     "system_s": after.ru_stime - before.ru_stime,
+                     "max_rss": after.ru_maxrss}
+              path = root / (str(os.getpid()) + ".json")
+              temporary = path.with_suffix(".tmp")
+              temporary.write_text(json.dumps(row, indent=2) + "\n")
+              temporary.replace(path)
+              return completed.returncode if completed.returncode >= 0 else 128 - completed.returncode
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          S10_PAYLOAD_fb5db9a12400
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -3063,7 +3109,7 @@ jobs:
           profile_args=()
           if [[ "${{ inputs.profile_compile }}" == "true" ]]; then
             export S10_COMPILE_PROFILE_DIR=/tmp/s10-compile-times
-            profile_args=("-DCMAKE_C_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_compile.py" "-DCMAKE_CXX_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_compile.py")
+            profile_args=("-DCMAKE_C_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_main_phase.py" "-DCMAKE_CXX_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_main_phase.py")
           fi
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON "${profile_args[@]}"
       - name: Inspect compiled main symbols
