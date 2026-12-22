@@ -22,7 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           apt-get update -qq
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git build-essential cmake python3-colcon-common-extensions ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-std-msgs ros-humble-geometry-msgs ros-humble-sensor-msgs
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git build-essential cmake python3-colcon-common-extensions ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-std-msgs ros-humble-geometry-msgs ros-humble-sensor-msgs ros-humble-rclpy
       - name: Fetch pinned public SDK
         run: |
           set -euo pipefail
@@ -3822,6 +3822,599 @@ jobs:
               p.add_argument('out',type=Path)
               run(p.parse_args())
           S10_PAYLOAD_b93dc16cdd4a
+          cat > /tmp/s10-tools/process_contract.py <<'S10_REPLAY_67de11e43d27ec23'
+          """Pure synthetic replay fixtures/checkers, NOT a running ROS/FSM validation.
+          
+          BSD-3-Clause; SDK joint offsets/directions follow the pinned S10 constructor.
+          No imports, sockets or processes here can control a real device or terminal.
+          """
+          import math
+          
+          OFFSETS_DEG=(-35,-145,156,0, 35,-145,156,0, -35,145,-156,0, 35,145,-156,0)
+          DIRECTIONS=(1,1,-1,1, 1,-1,1,-1, -1,1,-1,1, -1,-1,1,-1)
+          HOME=(0,-1,1.8,0, 0,-1,1.8,0, 0,1,-1.8,0, 0,1,-1.8,0)
+          FLOAT_FIELDS=('position','velocity','torque','kp','kd')
+          
+          
+          def feedback_positions(step):
+              return tuple((HOME[i]+0.0001*math.sin(0.07*step+i)-math.radians(OFFSETS_DEG[i]))/
+                           DIRECTIONS[i] for i in range(16))
+          
+          
+          def normalize_command(rows):
+              if len(rows)!=16:
+                  raise ValueError('Expected sixteen synthetic command joints')
+              result=[]
+              for row in rows:
+                  try:
+                      values=[row[name] for name in FLOAT_FIELDS]
+                      control=row['control_word']
+                  except (KeyError,TypeError):
+                      raise ValueError('Missing command fields') from None
+                  if any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x)
+                         for x in values):
+                      raise ValueError('Non-finite or invalid command value')
+                  if isinstance(control,bool) or not isinstance(control,int) or not 0<=control<=65535:
+                      raise ValueError('Invalid control word')
+                  result.append(dict(zip(FLOAT_FIELDS,map(float,values)),control_word=control))
+              return result
+          
+          
+          def matches(rows, kp, kd):
+              data=normalize_command(rows)
+              return all(row['control_word']==4 and abs(row['kp']-kp(i))<1e-4 and
+                         abs(row['kd']-kd(i))<1e-4 for i,row in enumerate(data))
+          
+          
+          def is_rl_steady(rows, edited=False):
+              return matches(rows,
+                  lambda i:0 if i%4==3 else (79 if edited and i%4==0 else 80),
+                  lambda i:0.8 if i%4==3 else (2.125 if edited and i%4==0 else 2))
+          
+          
+          def is_idle(rows):
+              return matches(rows,lambda i:0,lambda i:0)
+          
+          
+          def is_standing(rows):
+              data=normalize_command(rows)
+              return all(row['control_word']==4 and abs(row['kp']-(0 if i%4==3 else 120))<1e-4
+                         and (abs(row['kd'])<1e-4 or abs(row['kd']-1)<1e-4 if i%4==3 else abs(row['kd']-2)<1e-4)
+                         for i,row in enumerate(data))
+          
+          
+          def is_damping(rows):
+              return matches(rows,lambda i:0,lambda i:1 if i%4==3 else 2)
+          
+          
+          def assert_fixture_environment(env):
+              try:
+                  domain=int(env.get('ROS_DOMAIN_ID',''))
+              except ValueError:
+                  domain=-1
+              if (env.get('ROS_LOCALHOST_ONLY')!='1' or not 230<=domain<=232
+                      or env.get('RMW_IMPLEMENTATION')!='rmw_fastrtps_cpp'
+                      or env.get('ROS_DISCOVERY_SERVER') or env.get('FASTRTPS_DEFAULT_PROFILES_FILE')
+                      or env.get('FASTDDS_DEFAULT_PROFILES_FILE') or env.get('CYCLONEDDS_URI')):
+                  raise ValueError('Only isolated localhost Fast-RTPS domains 230..232 may run the fixture')
+          S10_REPLAY_67de11e43d27ec23
+          cat > /tmp/s10-tools/process_replay.py <<'S10_REPLAY_6821fc3714b6047c'
+          """Isolated software-only replay of the actual S10 executable; NOT robot validation.
+          
+          The ROS entry point is restricted to this owned Linux ARM CI container. Local
+          unit tests use only pure checkers and a private PTY with a synthetic child.
+          """
+          import argparse
+          import errno
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import signal
+          import subprocess
+          import time
+          
+          import process_contract as contract
+          
+          
+          def fixture_environment(base, domain, library_dirs):
+              env = dict(base)
+              for key in ('ROS_DISCOVERY_SERVER', 'FASTRTPS_DEFAULT_PROFILES_FILE',
+                          'FASTDDS_DEFAULT_PROFILES_FILE', 'CYCLONEDDS_URI'):
+                  env.pop(key, None)
+              env.update(ROS_LOCALHOST_ONLY='1', ROS_DOMAIN_ID=str(domain),
+                         RMW_IMPLEMENTATION='rmw_fastrtps_cpp',
+                         LD_LIBRARY_PATH=':'.join(map(str, [*library_dirs, '/opt/ros/humble/lib'])))
+              contract.assert_fixture_environment(env)
+              return env
+          
+          
+          class ReplayGate:
+              PHASES = ('idle', 'stand', 'rl', 'damping')
+              MARKERS = ('timer start ...', 'idle_state ------------> standup_state',
+                         'standup_state ------------> rl_control', 'rl_control ------------> joint_damping')
+              ACTIONS = (b'z', b'c', b'r', b'')
+              LIMITS = (12, 10, 12, 5)
+          
+              def __init__(self, edited, now):
+                  self.edited = edited
+                  self.index = 0
+                  self.entered = self.last = now
+                  self.consecutive = 0
+                  self.total = 0
+                  self.evidence = {}
+                  self.pending = []
+          
+              @property
+              def done(self):
+                  return self.index == len(self.PHASES)
+          
+              def check_deadline(self, now):
+                  if not self.done and now-self.entered > self.LIMITS[self.index]:
+                      raise TimeoutError('Replay stage timeout: '+self.PHASES[self.index])
+          
+              def push(self, rows, now, output):
+                  rows = contract.normalize_command(rows)
+                  if now < self.last:
+                      raise ValueError('Backwards monotonic clock')
+                  self.total += 1
+                  if self.done:
+                      return None
+                  self.check_deadline(now)
+                  if now-self.last > .15:
+                      self.consecutive = 0
+                      self.pending.clear()
+                  self.last = now
+                  checks = (contract.is_idle, contract.is_standing,
+                            lambda r: contract.is_rl_steady(r, self.edited), contract.is_damping)
+                  if self.MARKERS[self.index] not in output or not checks[self.index](rows):
+                      self.consecutive = 0
+                      self.pending.clear()
+                      return None
+                  self.consecutive += 1
+                  self.pending.append({'received_monotonic': now, 'joints': rows})
+                  if self.consecutive < 5:
+                      return None
+                  self.evidence[self.PHASES[self.index]] = {
+                      'consecutive': self.consecutive, 'elapsed_in_stage': now-self.entered,
+                      'output_marker': self.MARKERS[self.index], 'sampled_commands': self.pending}
+                  action = self.ACTIONS[self.index]
+                  self.index += 1
+                  self.entered = now
+                  self.consecutive = 0
+                  self.pending = []
+                  return action
+          
+          
+          class OwnedPty:
+              def __init__(self, argv, cwd, env):
+                  master, slave = os.openpty()
+                  self.master = master
+                  self.output = ''
+                  self.forced_cleanup = False
+                  try:
+                      self.proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=slave,
+                          stdout=slave, stderr=slave, start_new_session=True, close_fds=True)
+                  except BaseException:
+                      os.close(master)
+                      raise
+                  finally:
+                      os.close(slave)
+                  os.set_blocking(master, False)
+          
+              @property
+              def pid(self):
+                  return self.proc.pid
+          
+              @property
+              def returncode(self):
+                  return self.proc.poll()
+          
+              def drain(self):
+                  while self.master >= 0:
+                      try:
+                          data = os.read(self.master, 65536)
+                      except OSError as error:
+                          if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EIO):
+                              break
+                          raise
+                      if not data:
+                          break
+                      self.output += data.decode('utf-8', errors='replace')
+                      if len(self.output) > 2_000_000:
+                          raise RuntimeError('Child output exceeded bounded capture')
+          
+              def send(self, data):
+                  if data not in (b'z', b'c', b'r'):
+                      raise ValueError('Only replay mode keys are allowed')
+                  if os.write(self.master, data) != 1:
+                      raise RuntimeError('Short write to owned PTY')
+          
+              def interrupt(self):
+                  if self.returncode is None:
+                      self.proc.send_signal(signal.SIGINT)
+          
+              def finish(self, timeout):
+                  end = time.monotonic()+timeout
+                  while self.returncode is None:
+                      self.drain()
+                      if time.monotonic() > end:
+                          raise TimeoutError('Owned child did not exit')
+                      time.sleep(.01)
+                  self.drain()
+                  return self.returncode
+          
+              def close(self):
+                  try:
+                      if self.returncode is None:
+                          self.forced_cleanup = True
+                          self.proc.terminate()
+                          try:self.proc.wait(timeout=1)
+                          except subprocess.TimeoutExpired:
+                              self.proc.kill()
+                              self.proc.wait(timeout=2)
+                  finally:
+                      if self.master >= 0:
+                          os.close(self.master)
+                          self.master = -1
+          
+          
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          
+          
+          def run(args):
+              if (platform.system(), platform.machine(), os.environ.get('ROS_DISTRO'),
+                      os.environ.get('GITHUB_ACTIONS'), os.environ.get('GITHUB_REPOSITORY')) != (
+                      'Linux', 'aarch64', 'humble', 'true', 'zhangmengzhuoa/sdk_deploy'):
+                  raise RuntimeError('Real SDK replay is restricted to the owned native ARM/Humble CI container')
+              workspace = args.workspace.resolve(strict=True)
+              if workspace not in (Path('/tmp/s10-profile'), Path('/tmp/s10-e2e-original')):
+                  raise ValueError('Unexpected disposable CI workspace')
+              executable = workspace/'install/s10_sdk_deploy/lib/s10_sdk_deploy/rl_deploy'
+              sdk = workspace/'src/S10_sdk_deploy'
+              model = sdk/'policy/policy.onnx'
+              runtime = sdk/'third_party/onnxruntime/arm/lib/libonnxruntime.so'
+              binary_bytes = executable.read_bytes()
+              if binary_bytes[:4] != b'\x7fELF' or int.from_bytes(binary_bytes[18:20], 'little') != 183:
+                  raise ValueError('Expected actual ARM64 ELF executable')
+              expected_model = '92db62c118c4ebad3da8bfedb89691f8caae8803966b472b4ce541e1a32f2d0d'
+              if digest(model) != expected_model:
+                  raise ValueError('Unexpected model')
+              args.out.mkdir(parents=True, exist_ok=False)
+              native = args.out/'native'
+              native.mkdir()
+              for name in ('libonnxruntime.so', 'libonnxruntime.so.1'):
+                  (native/name).symlink_to(runtime)
+              env = fixture_environment(os.environ, args.domain, [native, workspace/'install/drdds/lib'])
+              os.environ.clear()
+              os.environ.update(env)
+              report = {'scope': __doc__, 'passed': False, 'edited': args.edited,
+                        'workspace': str(workspace), 'domain': args.domain,
+                        'actual_executable': str(executable), 'executable_sha256': digest(executable),
+                        'model_sha256': expected_model, 'platform': ['Linux', 'aarch64'],
+                        'hardware_or_physics': False, 'entry_point_modified_for_test': False,
+                        'sha256': {p.name:digest(p) for p in [Path(__file__), Path(contract.__file__)]}}
+              gate = ReplayGate(args.edited, time.monotonic())
+              child = OwnedPty([str(executable)], workspace, env)
+              node = None
+              rclpy = None
+              try:
+                  # Child is started BEFORE rclpy/DDS creates threads. Never use a real TTY.
+                  import rclpy
+                  import drdds
+                  from drdds.msg import JointsData, ImuData, BatteryData, BatteryDataValue, JointsDataCmd
+                  report['drdds_python_path'] = str(Path(drdds.__file__).resolve())
+                  if not Path(drdds.__file__).resolve().is_relative_to(workspace/'install'):
+                      raise RuntimeError('Python ROSIDL definitions came from another variant')
+                  rclpy.init(args=[])
+                  node = rclpy.create_node('s10_private_replay_'+str(args.domain), enable_rosout=False)
+                  jp = node.create_publisher(JointsData, '/JOINTS_DATA', 10)
+                  ip = node.create_publisher(ImuData, '/IMU_DATA', 10)
+                  bp = node.create_publisher(BatteryData, '/BATTERY_DATA', 10)
+          
+                  def commands(message):
+                      rows = [{name:getattr(joint, name) for name in (*contract.FLOAT_FIELDS, 'control_word')}
+                              for joint in message.data.joints_data]
+                      action = gate.push(rows, time.monotonic(), child.output)
+                      if action:
+                          child.send(action)
+          
+                  subscription = node.create_subscription(JointsDataCmd, '/JOINTS_CMD', commands, 100)
+                  step = 0
+          
+                  def pump():
+                      nonlocal step
+                      child.drain()
+                      if child.returncode is not None:
+                          raise RuntimeError('Production process exited early: '+str(child.returncode))
+                      stamp = node.get_clock().now().to_msg()
+                      jm, im, bm = JointsData(), ImuData(), BatteryData()
+                      for message in (jm, im, bm):
+                          message.header.stamp = stamp
+                          message.header.frame_id = step
+                      for i, position in enumerate(contract.feedback_positions(step)):
+                          joint = jm.data.joints_data[i]
+                          joint.position = float(position)
+                          joint.velocity = joint.torque = 0.0
+                          joint.motion_temp = 30.0
+                          joint.driver_temp = 35.0
+                          joint.status_word = 1
+                      im.data.acc_z = 9.815
+                      batteries = [BatteryDataValue(), BatteryDataValue()]
+                      for battery in batteries:battery.battery_level = 80
+                      bm.data = batteries
+                      jp.publish(jm);ip.publish(im);bp.publish(bm)
+                      rclpy.spin_once(node, timeout_sec=.003)
+                      step += 1
+                      time.sleep(.002)
+          
+                  while not gate.done:
+                      gate.check_deadline(time.monotonic())
+                      pump()
+                  child.interrupt()
+                  code = child.finish(4)
+                  if code != 0:
+                      raise RuntimeError('Unclean shutdown after RL OnExit: '+str(code))
+                  if digest(executable) != report['executable_sha256']:
+                      raise RuntimeError('Executable changed during replay')
+                  report.update(passed=True, feedback_frames=step, received_command_frames=gate.total,
+                                transition_evidence=gate.evidence, exit_code=code,
+                                actual_keys=['z', 'c', 'r'], sigint_after_damping=True)
+                  return report
+              except BaseException as error:
+                  report['error'] = type(error).__name__+': '+str(error)
+                  report['partial_transition_evidence'] = gate.evidence
+                  # Best effort transition out of RL on failure, never hide a failing run.
+                  if node is not None and child.returncode is None:
+                      try:
+                          child.send(b'r')
+                          end = time.monotonic()+.5
+                          while time.monotonic() < end:pump()
+                      except Exception:pass
+                  raise
+              finally:
+                  child.close()
+                  if node is not None:node.destroy_node()
+                  if rclpy is not None and rclpy.ok():rclpy.shutdown()
+                  report['forced_cleanup'] = child.forced_cleanup
+                  report['child_exit_code'] = child.returncode
+                  (args.out/'process.log').write_text(child.output)
+                  (args.out/'result.json').write_text(json.dumps(report, indent=2)+'\n')
+          
+          
+          if __name__ == '__main__':
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('workspace', type=Path)
+              parser.add_argument('out', type=Path)
+              parser.add_argument('--domain', type=int, required=True)
+              parser.add_argument('--edited', action='store_true')
+              run(parser.parse_args())
+          S10_REPLAY_6821fc3714b6047c
+          cat > /tmp/s10-tools/test_process_contract.py <<'S10_REPLAY_b44482063f8af09c'
+          import math
+          import unittest
+          import process_contract as c
+          
+          
+          class ProcessContractTests(unittest.TestCase):
+              def sample(self, mode='rl', edited=False):
+                  rows=[]
+                  for i in range(16):
+                      wheel=i%4==3
+                      kp=(0 if wheel else (79 if edited and i%4==0 else 80))
+                      kd=(0.8 if wheel else (2.125 if edited and i%4==0 else 2))
+                      if mode=='idle':kp,kd=0,0
+                      if mode=='stand':kp,kd=(0 if wheel else 120),(1 if wheel else 2)
+                      if mode=='damp':kp,kd=0,(1 if wheel else 2)
+                      rows.append(dict(position=0.2,velocity=0,torque=0,kp=kp,kd=kd,control_word=4))
+                  return rows
+          
+              def test_fixture_feedback_is_finite_moving_and_inside_idle_limits(self):
+                  old=c.feedback_positions(0)
+                  new=c.feedback_positions(1)
+                  self.assertEqual(len(old),16)
+                  for i,(a,b) in enumerate(zip(old,new)):
+                      self.assertTrue(math.isfinite(a))
+                      self.assertNotEqual(a,b)
+                      position=a*c.DIRECTIONS[i]+math.radians(c.OFFSETS_DEG[i])
+                      self.assertLess(abs(position),[0.61,2.53,2.72,float('inf')][i%4])
+          
+              def test_default_and_edited_rl_gains_are_distinguished(self):
+                  self.assertTrue(c.is_rl_steady(self.sample()))
+                  self.assertTrue(c.is_rl_steady(self.sample(edited=True),True))
+                  self.assertFalse(c.is_rl_steady(self.sample(edited=True)))
+                  self.assertFalse(c.is_rl_steady(self.sample(),True))
+          
+              def test_other_states_and_partial_warmup_are_not_steady_policy(self):
+                  for mode in ('idle','stand','damp'):
+                      self.assertFalse(c.is_rl_steady(self.sample(mode)))
+                  x=self.sample()
+                  x[0]['kp']*=0.5
+                  self.assertFalse(c.is_rl_steady(x))
+          
+              def test_reset_packets_are_not_control_state_evidence(self):
+                  x=self.sample()
+                  x[0]['control_word']=17
+                  self.assertFalse(c.is_rl_steady(x))
+          
+              def test_idle_stand_damping_have_distinct_gain_signatures(self):
+                  self.assertTrue(c.is_idle(self.sample('idle')))
+                  self.assertTrue(c.is_standing(self.sample('stand')))
+                  self.assertTrue(c.is_damping(self.sample('damp')))
+                  self.assertFalse(c.is_idle(self.sample('damp')))
+                  self.assertFalse(c.is_damping(self.sample()))
+                  self.assertFalse(c.is_standing(self.sample()))
+          
+              def test_invalid_shapes_numbers_and_control_words_are_rejected(self):
+                  for x in ([],self.sample()[:-1]):
+                      with self.assertRaises(ValueError):c.normalize_command(x)
+                  for key,val in [('position',float('nan')),('velocity',float('inf')),
+                                  ('kp','80'),('kd',True),('control_word',-1),('control_word',1.5)]:
+                      x=self.sample();x[0][key]=val
+                      with self.assertRaises(ValueError):c.normalize_command(x)
+                  x=self.sample();del x[0]['torque']
+                  with self.assertRaises(ValueError):c.normalize_command(x)
+          
+              def test_only_private_fixture_domain_and_localhost_are_allowed(self):
+                  good=dict(ROS_LOCALHOST_ONLY='1',ROS_DOMAIN_ID='232',RMW_IMPLEMENTATION='rmw_fastrtps_cpp')
+                  c.assert_fixture_environment(good)
+                  for patch in (dict(ROS_LOCALHOST_ONLY='0'),dict(ROS_DOMAIN_ID='0'),
+                                dict(ROS_DOMAIN_ID='invalid'),dict(RMW_IMPLEMENTATION='other'),
+                                dict(ROS_DISCOVERY_SERVER='outside'),dict(FASTRTPS_DEFAULT_PROFILES_FILE='outside.xml'),
+                                dict(ROS_DOMAIN_ID='233'),dict(FASTDDS_DEFAULT_PROFILES_FILE='outside.xml'),
+                                dict(CYCLONEDDS_URI='outside')):
+                      with self.assertRaises(ValueError):c.assert_fixture_environment(dict(good,**patch))
+          
+          
+          if __name__=='__main__':
+              unittest.main()
+          S10_REPLAY_b44482063f8af09c
+          cat > /tmp/s10-tools/test_replay_driver.py <<'S10_REPLAY_778928b0796aa0f4'
+          import os
+          from pathlib import Path
+          import signal
+          import sys
+          import tempfile
+          import time
+          import unittest
+          
+          import test_process_contract as contract_tests
+          from process_replay import ReplayGate, OwnedPty, fixture_environment
+          
+          
+          class GateTests(unittest.TestCase):
+              def setUp(self):
+                  self.sample = contract_tests.ProcessContractTests().sample
+                  self.gate = ReplayGate(False, 0)
+          
+              def push(self, mode, start, output='', edited=False, count=5):
+                  result = None
+                  for i in range(count):
+                      result = self.gate.push(self.sample(mode, edited), start+i*.01, output)
+                  return result
+          
+              def test_actual_sequence_needs_output_and_consecutive_numeric_packets(self):
+                  self.assertIsNone(self.push('idle', .1))
+                  self.assertEqual(self.push('idle', .2, 'timer start ...'), b'z')
+                  self.assertEqual(self.push('stand', .4, 'idle_state ------------> standup_state'), b'c')
+                  self.assertIsNone(self.push('rl', .6))
+                  self.assertEqual(self.push('rl', .8, 'standup_state ------------> rl_control'), b'r')
+                  self.assertIsNone(self.push('damp', 1.0))
+                  self.assertEqual(self.push('damp', 1.2, 'rl_control ------------> joint_damping'), b'')
+                  self.assertTrue(self.gate.done)
+                  self.assertEqual(list(self.gate.evidence), ['idle', 'stand', 'rl', 'damping'])
+                  self.assertTrue(all(x['consecutive'] >= 5 for x in self.gate.evidence.values()))
+          
+              def test_nonmatching_packet_and_long_gap_reset_consecutive_count(self):
+                  self.push('idle', .01, 'timer start ...', count=4)
+                  self.gate.push(self.sample('stand'), .06, 'timer start ...')
+                  self.assertIsNone(self.push('idle', .07, 'timer start ...', count=4))
+                  self.assertIsNone(self.gate.push(self.sample('idle'), .4, 'timer start ...'))
+                  self.assertEqual(self.push('idle', .41, 'timer start ...', count=4), b'z')
+          
+              def test_edited_variant_rejects_original_rl_signature(self):
+                  self.gate = ReplayGate(True, 0)
+                  self.push('idle', .1, 'timer start ...')
+                  self.push('stand', .2, 'idle_state ------------> standup_state')
+                  self.assertIsNone(self.push('rl', .3, 'standup_state ------------> rl_control'))
+                  self.assertEqual(self.push('rl', .4, 'standup_state ------------> rl_control', edited=True), b'r')
+          
+              def test_bad_commands_and_backwards_clock_fail_closed(self):
+                  rows = self.sample('idle');rows[3]['torque'] = float('nan')
+                  with self.assertRaises(ValueError):self.gate.push(rows, .1, '')
+                  self.gate.push(self.sample('idle'), .2, '')
+                  with self.assertRaises(ValueError):self.gate.push(self.sample('idle'), .1, '')
+          
+              def test_stage_timeout_even_without_received_messages(self):
+                  with self.assertRaisesRegex(TimeoutError, 'idle'):self.gate.check_deadline(13)
+          
+              def test_completed_gate_cannot_send_another_keyboard_command(self):
+                  self.push('idle', .1, 'timer start ...')
+                  self.push('stand', .2, 'idle_state ------------> standup_state')
+                  self.push('rl', .3, 'standup_state ------------> rl_control')
+                  self.push('damp', .4, 'rl_control ------------> joint_damping')
+                  self.assertIsNone(self.gate.push(self.sample('idle'), .6, 'timer start ...'))
+          
+          
+          class EnvironmentTests(unittest.TestCase):
+              def test_fixture_removes_external_discovery_and_does_not_mutate_caller(self):
+                  base = dict(ROS_DISCOVERY_SERVER='outside', FASTRTPS_DEFAULT_PROFILES_FILE='a.xml',
+                              FASTDDS_DEFAULT_PROFILES_FILE='b.xml', CYCLONEDDS_URI='outside',
+                              ROS_DOMAIN_ID='0', LD_LIBRARY_PATH='unrelated')
+                  env = fixture_environment(base, 232, [Path('/tmp/own-libs')])
+                  self.assertEqual(base['ROS_DOMAIN_ID'], '0')
+                  self.assertEqual(env['ROS_DOMAIN_ID'], '232')
+                  self.assertEqual(env['ROS_LOCALHOST_ONLY'], '1')
+                  self.assertEqual(env['LD_LIBRARY_PATH'], '/tmp/own-libs:/opt/ros/humble/lib')
+                  for k in ('ROS_DISCOVERY_SERVER', 'FASTRTPS_DEFAULT_PROFILES_FILE',
+                            'FASTDDS_DEFAULT_PROFILES_FILE', 'CYCLONEDDS_URI'):
+                      self.assertNotIn(k, env)
+          
+              def test_external_domain_is_rejected(self):
+                  with self.assertRaises(ValueError):fixture_environment({}, 0, [])
+                  with self.assertRaises(ValueError):fixture_environment({}, 233, [])
+          
+          
+          class PtyTests(unittest.TestCase):
+              def test_private_pty_roundtrip_and_signal_cleanup_does_not_use_parent_terminal(self):
+                  code = ('import os,signal,time,tty;tty.setraw(0);'
+                          'signal.signal(signal.SIGINT,lambda *_:exit(0));'
+                          'print("READY",flush=True);x=os.read(0,1);'
+                          'print("GOT_"+x.decode(),flush=True);time.sleep(30)')
+                  with tempfile.TemporaryDirectory() as td:
+                      child = OwnedPty([sys.executable, '-u', '-c', code], Path(td), dict(os.environ))
+                      try:
+                          self.assertNotEqual(child.pid, os.getpid())
+                          self.wait_for(child, 'READY')
+                          child.send(b'z');self.wait_for(child, 'GOT_z')
+                          child.interrupt()
+                          self.assertEqual(child.finish(3), 0)
+                      finally:child.close()
+                      self.assertIsNotNone(child.returncode)
+          
+              def test_failing_child_and_forced_cleanup_are_bounded(self):
+                  with tempfile.TemporaryDirectory() as td:
+                      child = OwnedPty([sys.executable, '-c', 'raise SystemExit(7)'], Path(td), dict(os.environ))
+                      try:self.assertEqual(child.finish(3), 7)
+                      finally:child.close()
+                      child = OwnedPty([sys.executable, '-c', 'import time;time.sleep(30)'], Path(td), dict(os.environ))
+                      start = time.monotonic();child.close()
+                      self.assertLess(time.monotonic()-start, 5)
+                      self.assertIsNotNone(child.returncode)
+          
+              def test_invalid_spawn_and_invalid_keys_are_rejected(self):
+                  with tempfile.TemporaryDirectory() as td:
+                      with self.assertRaises(FileNotFoundError):
+                          OwnedPty(['/definitely_missing_s10_test_binary'], Path(td), dict(os.environ))
+                      child = OwnedPty([sys.executable, '-c', 'import time;time.sleep(30)'], Path(td), dict(os.environ))
+                      try:
+                          with self.assertRaises(ValueError):child.send(b'w')
+                          with self.assertRaises(TimeoutError):child.finish(.001)
+                      finally:child.close()
+          
+              def test_sigterm_resistant_child_is_reaped_by_bounded_fallback(self):
+                  code = ('import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);'
+                          'print("READY",flush=True);time.sleep(30)')
+                  with tempfile.TemporaryDirectory() as td:
+                      child = OwnedPty([sys.executable, '-u', '-c', code], Path(td), dict(os.environ))
+                      try:
+                          self.wait_for(child, 'READY')
+                      finally:child.close()
+                      self.assertEqual(child.returncode, -signal.SIGKILL)
+                      self.assertTrue(child.forced_cleanup)
+          
+              def wait_for(self, child, text):
+                  end = time.monotonic()+3
+                  while text not in child.output and time.monotonic() < end:
+                      child.drain();time.sleep(.01)
+                  self.assertIn(text, child.output)
+          
+          
+          if __name__ == '__main__':
+              unittest.main()
+          S10_REPLAY_778928b0796aa0f4
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -3833,6 +4426,12 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/s10-policy-results
           python3 -B /tmp/s10-tools/verify_policy.py "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy/third_party/onnxruntime/arm/lib/libonnxruntime.so" | tee /tmp/s10-policy-results/policy.json
+      - name: Test private replay contracts before native builds
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s /tmp/s10-tools -p test_process_contract.py -v
+          python3 -B -m unittest discover -s /tmp/s10-tools -p test_replay_driver.py -v
       - name: Build candidate for isolated ROS regression
         if: ${{ !inputs.run_builds }}
         run: |
@@ -3893,6 +4492,35 @@ jobs:
           print(json.dumps({'scope': 'Static object symbol sizes, not compiler CPU timings or runtime latency. Name marker categories overlap.', 'objects': reports}, indent=2))
           print('END_MAIN_SYMBOL_REPORT')
           S10_SYMBOLS
+      - name: Build unchanged original for process replay
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          mkdir /tmp/s10-e2e-original
+          cd /tmp/s10-e2e-original
+          git -C "$GITHUB_WORKSPACE/sdk" archive aebe93a7db39ecfec01af40ba269b8456b733d94 src/drdds src/S10_sdk_deploy | tar -xf -
+          set +u
+          source /opt/ros/humble/setup.bash
+          set -u
+          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Run actual original main and four-state software path
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source /tmp/s10-e2e-original/install/local_setup.bash
+          set -u
+          python3 -B /tmp/s10-tools/process_replay.py /tmp/s10-e2e-original /tmp/s10-process-results/original --domain 230
+      - name: Run actual candidate default main and four-state software path
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source /tmp/s10-profile/install/local_setup.bash
+          set -u
+          python3 -B /tmp/s10-tools/process_replay.py /tmp/s10-profile /tmp/s10-process-results/candidate-default --domain 231
       - name: Validate actual SDK archive policy and gain edit
         if: ${{ !inputs.run_builds }}
         run: |
@@ -3901,6 +4529,15 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           python3 -B /tmp/s10-tools/verify_built_policy.py "$GITHUB_WORKSPACE/sdk" /tmp/s10-profile /tmp/s10-built-results
+      - name: Run actual edited candidate main and verify changed gains
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source /tmp/s10-profile/install/local_setup.bash
+          set -u
+          python3 -B /tmp/s10-tools/process_replay.py /tmp/s10-profile /tmp/s10-process-results/candidate-edited --domain 232 --edited
       - name: Validate six SDK topics on isolated localhost graph
         if: ${{ !inputs.run_builds }}
         run: |
@@ -3916,8 +4553,8 @@ jobs:
           python3 - <<'PYREPORT'
           from pathlib import Path
           import base64
-          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results'), Path('/tmp/s10-built-results')):
-              prefix = 'ros/' if root.name == 's10-ros-results' else ('built/' if root.name == 's10-built-results' else '')
+          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results'), Path('/tmp/s10-built-results'), Path('/tmp/s10-process-results')):
+              prefix = 'ros/' if root.name == 's10-ros-results' else ('built/' if root.name == 's10-built-results' else ('process/' if root.name == 's10-process-results' else ''))
               for p in sorted(root.rglob('*')):
                   if p.is_file() and p.suffix in ('.log', '.json', '.diff', '.bin'):
                       name = prefix + str(p.relative_to(root)) + ('.b64' if p.suffix == '.bin' else '')
