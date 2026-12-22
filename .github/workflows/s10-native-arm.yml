@@ -1,0 +1,559 @@
+name: S10 native ARM build comparison
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    container:
+      image: ros:humble-ros-base-jammy
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install official build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git build-essential cmake python3-colcon-common-extensions ros-humble-rosidl-default-generators ros-humble-rclcpp ros-humble-std-msgs ros-humble-geometry-msgs ros-humble-sensor-msgs
+      - name: Fetch pinned public SDK
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          git init sdk
+          git -C sdk remote add origin https://github.com/DeepRoboticsLab/sdk_deploy.git
+          git -C sdk fetch --filter=blob:none --depth=1 origin aebe93a7db39ecfec01af40ba269b8456b733d94
+          git -C sdk sparse-checkout set src/drdds src/S10_sdk_deploy
+          git -C sdk checkout --detach FETCH_HEAD
+      - name: Prepare reviewed benchmark and patches
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/s10-tools
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_81dacb51a150'
+          """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
+
+          No robot process, ROS node or model execution. Works on the pinned Git tree only.
+          """
+          import argparse
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import platform
+          import shutil
+          import statistics
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import time
+          from datetime import datetime, timezone
+
+          from s10_fixture import (BASE, HERE, MODEL, MODEL_SHA256, PATCHES, SDK,
+                                   apply_in_copy, digest, edit_fixture)
+
+          DRDDS = Path("src/drdds")
+          PACKAGE = "s10_sdk_deploy"
+          LIBS = ("generator_c", "typesupport_c", "typesupport_cpp",
+                  "typesupport_introspection_c", "typesupport_introspection_cpp",
+                  "typesupport_fastrtps_c", "typesupport_fastrtps_cpp", "generator_py")
+
+
+          def require(ok, message):
+              if not ok:
+                  raise RuntimeError(message)
+
+
+          def write(path, data):
+              path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+          def record(command, **kw):
+              return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT, **kw).strip()
+
+
+          def preflight(args):
+              machine = platform.machine()
+              require(sys.platform == "linux" and machine in ("aarch64", "x86_64"),
+                      "Requires native Linux aarch64 or x86_64 with ROS 2 Humble. No build started.")
+              require(os.environ.get("ROS_DISTRO") == "humble" and os.environ.get("ROS_VERSION") == "2",
+                      "Source a clean ROS 2 Humble underlay first.")
+              missing = [t for t in ("git", "colcon", "cmake", "make", "gcc", "g++", "ros2")
+                         if not shutil.which(t)]
+              require(not missing, "Missing build tools: " + ", ".join(missing))
+              target = "arm" if machine == "aarch64" else "x86"
+              if target == "arm":
+                  require(all(shutil.which(x) for x in ("aarch64-linux-gnu-gcc", "aarch64-linux-gnu-g++")),
+                          "Missing native aarch64 compiler names required by upstream")
+              require(args.jobs > 0 and args.rounds > 0, "Jobs and rounds must be positive")
+              require(args.repo.is_dir(), "A checkout containing the upstream commit is required")
+              require(record(["git", "-C", args.repo, "rev-parse", "--verify", BASE + "^{commit}"]) == BASE,
+                      "Missing pinned Git object")
+              for name in ("drdds", PACKAGE):
+                  r = subprocess.run(["ros2", "pkg", "prefix", name], capture_output=True)
+                  require(r.returncode != 0, f"Existing overlay contains {name}. Start with a clean underlay.")
+              require(not args.out.exists() and not args.out.is_symlink(), "Output must be a new directory")
+              return {
+                  "baseline": BASE, "utc": datetime.now(timezone.utc).isoformat(),
+                  "platform": target, "machine": machine, "kernel": platform.release(),
+                  "ros_distro": os.environ["ROS_DISTRO"], "jobs": args.jobs, "rounds": args.rounds,
+                  "cpu_count": os.cpu_count(), "python": platform.python_version(),
+                  "versions": {t: record([t, "--version"]).splitlines()[0]
+                               for t in ("gcc", "g++", "cmake", "make", "git")},
+                  "colcon_packages": record([sys.executable, "-c",
+                      "from importlib.metadata import version; "
+                      "print({p:version(p) for p in ['colcon-core','colcon-cmake','colcon-ros']})"]),
+                  "sha256": {p.name: digest(p) for p in [*PATCHES, Path(__file__), HERE / "s10_fixture.py"]},
+                  "scope": "Build and install only. Neither hardware identity nor runtime correctness is certified.",
+                  "cache": "Fresh trees per pair member, no compiler cache. OS page cache is not flushed.",
+              }
+
+
+          def extract_snapshot(archive, work):
+              # A fixed git archive may contain relative .so symlinks. Do not follow a link
+              # while unpacking any file. Refuse anything leaving this private directory.
+              links = []
+              with tarfile.open(archive) as tar:
+                  for item in tar:
+                      rel = Path(item.name)
+                      require(not rel.is_absolute() and ".." not in rel.parts and rel.parts and
+                              rel.parts[0] == "src", "Invalid archive path")
+                      path = work / rel
+                      if item.isdir():
+                          path.mkdir(exist_ok=True, parents=True)
+                      elif item.isfile():
+                          path.parent.mkdir(exist_ok=True, parents=True)
+                          with tar.extractfile(item) as stream, path.open("xb") as f:
+                              shutil.copyfileobj(stream, f)
+                          path.chmod(item.mode & 0o755)
+                      elif item.issym():
+                          require(not Path(item.linkname).is_absolute(), "Absolute archive link")
+                          links.append((path, item.linkname))
+                      else:
+                          raise RuntimeError(f"Unexpected Git archive entry: {rel}")
+              for path, link in links:
+                  require(work.resolve() in (path.parent / link).resolve().parents,
+                          "Invalid archive link")
+                  path.parent.mkdir(exist_ok=True, parents=True)
+                  path.symlink_to(link)
+              for path, _ in links:
+                  require(work.resolve() in path.resolve(strict=True).parents, "Invalid archive link")
+
+
+          def prepare(work, archive, candidate, target):
+              extract_snapshot(archive, work)
+              require(digest(work / MODEL) == MODEL_SHA256, "Policy model missing or unexpected")
+              ort = work / SDK / "third_party/onnxruntime" / target / "lib/libonnxruntime.so"
+              require(ort.is_file(), "Missing ONNX runtime")
+              check_elf(ort, target)
+              if candidate:
+                  apply_in_copy(work, PATCHES)
+              require(not any((work / p).exists() for p in ("build", "install", "log")),
+                      "Reused workspace")
+
+
+          def check_elf(path, target):
+              with path.open("rb") as f:
+                  head = f.read(20)
+              require(head[:6] == b"\x7fELF\x02\x01" and len(head) == 20 and
+                      int.from_bytes(head[18:20], "little") == {"arm": 183, "x86": 62}[target],
+                      f"Expected a native 64-bit ELF file: {path.name}")
+
+
+          def build_env(work, jobs):
+              env = dict(os.environ)
+              for key in ("CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR_PLATFORM", "COLCON_DEFAULTS_FILE",
+                          "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER", "MFLAGS",
+                          "MAKEOVERRIDES", "CFLAGS", "CXXFLAGS", "LDFLAGS"):
+                  env.pop(key, None)
+              env.update(MAKEFLAGS=f"-j{jobs}", CMAKE_BUILD_PARALLEL_LEVEL=str(jobs),
+                         CCACHE_DISABLE="1", CMAKE_GENERATOR="Unix Makefiles",
+                         COLCON_HOME=str(work / ".colcon"), CC="gcc", CXX="g++",
+                         CMAKE_EXPORT_COMPILE_COMMANDS="ON")
+              return env
+
+
+          def command(target, candidate):
+              args = ["colcon", "build", "--base-paths", "src", "--executor", "sequential",
+                      "--packages-up-to", PACKAGE, "--event-handlers", "console_direct+",
+                      "--cmake-args", "-DBUILD_PLATFORM=" + target, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+              if candidate:
+                  args.append("-DDRDDS_BATCH_GENERATED=ON")
+              return args
+
+
+          def invoke(work, env, command_line, logs, phase):
+              with (logs / (phase + ".log")).open("xb") as log:
+                  start = time.perf_counter()
+                  process = subprocess.run(command_line, cwd=work, env=env, stdout=log,
+                                           stderr=subprocess.STDOUT)
+                  elapsed = time.perf_counter() - start
+              require(process.returncode == 0, f"colcon failed, see {logs}/{phase}.log")
+              return elapsed
+
+
+          def inspect_build(work, logs, phase, target):
+              install = work / "install"
+              exe = install / PACKAGE / "lib" / PACKAGE / "rl_deploy"
+              check_elf(exe, target)
+              libs = sorted(p.name for p in (install / "drdds/lib").glob("libdrdds__*.so"))
+              for name in LIBS:
+                  require(f"libdrdds__rosidl_{name}.so" in libs, f"Missing ROSIDL library: {name}")
+              manifest = {}
+              for kind, count in (("msg", 20), ("srv", 1)):
+                  files = list((install / "drdds/share/drdds" / kind).glob("*." + kind))
+                  require(len(files) == count, f"Missing installed {kind} files")
+                  manifest.update({str(p.relative_to(install)): digest(p) for p in files})
+              objects = {}
+              for kind in ("drdds", PACKAGE):
+                  directory = work / "build" / kind
+                  db = directory / "compile_commands.json"
+                  require(db.is_file() and json.loads(db.read_text()), f"Missing compiler database: {kind}")
+                  shutil.copyfile(db, logs / f"{phase}-{kind}-commands.json")
+                  for path in directory.rglob("*.o"):
+                      info = path.stat()
+                      objects[str(path.relative_to(work))] = [info.st_mtime_ns, info.st_size, digest(path)]
+              require(any(n.endswith("/main.cpp.o") for n in objects), "rl_deploy main object missing")
+              write(logs / (phase + "-objects.json"), objects)
+              return {"rl_deploy_sha256": digest(exe), "libraries": libs, "interfaces": manifest,
+                      "object_count": len(objects)}, objects
+
+
+          def object_delta(old, new, candidate):
+              require(old.keys() == new.keys(), "Object set changed unexpectedly")
+              changes = sorted(n for n in new if new[n] != old[n])
+              expected = "/s10_policy_gains.cpp.o" if candidate else "/main.cpp.o"
+              require(any(n.endswith(expected) and old[n][2] != new[n][2] for n in changes),
+                      "Incremental build did not update the expected object code")
+              if candidate:
+                  require(len(changes) == 1, f"Unrelated objects rebuilt: {changes}")
+              return changes
+
+
+          def one_build(args, archive, index, candidate, target):
+              label = "candidate" if candidate else "baseline"
+              logs = args.out / f"{index:02d}-{label}"
+              logs.mkdir()
+              with tempfile.TemporaryDirectory(prefix="s10-pair-") as folder:
+                  work = Path(folder).resolve()
+                  prepare(work, archive, candidate, target)
+                  cmd = command(target, candidate)
+                  env = build_env(work, args.jobs)
+                  write(logs / "settings.json", {
+                      "argv": cmd, "environment": {k: env[k] for k in (
+                          "CC", "CXX", "MAKEFLAGS", "CMAKE_BUILD_PARALLEL_LEVEL",
+                          "CMAKE_GENERATOR", "CCACHE_DISABLE")},
+                  })
+                  clean = invoke(work, env, cmd, logs, "clean")
+                  first, old = inspect_build(work, logs, "clean", target)
+                  unity_files = sorted(n for n in old if "/Unity/" in n and n.startswith("build/drdds/"))
+                  if candidate:
+                      require(all(any(f"drdds__rosidl_{suffix}.dir/Unity/" in n for n in unity_files)
+                                  for suffix in LIBS), "One or more expected libraries were not batched")
+                  else:
+                      require(not unity_files, "Unexpected unity build in baseline")
+                  time.sleep(1.05)
+                  (logs / "gains.diff").write_text(edit_fixture(work, candidate), encoding="utf-8")
+                  incremental = invoke(work, env, cmd, logs, "incremental")
+                  second, new = inspect_build(work, logs, "incremental", target)
+                  require(first["rl_deploy_sha256"] != second["rl_deploy_sha256"],
+                          "Installed rl_deploy did not change after gain edit")
+                  for key in ("libraries", "interfaces"):
+                      require(first[key] == second[key], f"Incremental change affected {key}")
+                  result = {"clean_s": clean, "incremental_s": incremental,
+                            "before": first, "after": second,
+                            "changed_objects": object_delta(old, new, candidate),
+                            "unity_objects": unity_files}
+                  write(logs / "result.json", result)
+                  return result
+
+
+          def compare(rows):
+              require(rows, "Need at least one pair")
+              for pair in rows:
+                  for key in ("libraries", "interfaces"):
+                      require(pair["candidate"]["before"][key] == pair["baseline"]["before"][key],
+                              f"Builds installed different {key}")
+              summary = {}
+              for metric, limit in (("clean_s", 0.20), ("incremental_s", 0.10)):
+                  base = [r["baseline"][metric] for r in rows]
+                  test = [r["candidate"][metric] for r in rows]
+                  require(all(math.isfinite(t) and t > 0 for t in base + test), "Invalid timing")
+                  ordinary = statistics.median(base)
+                  candidate = statistics.median(test)
+                  ratios = [b / a for a, b in zip(base, test)]
+                  summary[metric] = {
+                      "baseline_s": base, "candidate_s": test, "per_round_ratios": ratios,
+                      "baseline_median_s": ordinary, "candidate_median_s": candidate,
+                      "ratio_of_medians": candidate / ordinary, "target_ratio": limit,
+                      "each_pair_within_time_limit": all(r <= limit for r in ratios),
+                  }
+              return summary
+
+
+          def main(args):
+              args.repo = args.repo.resolve()
+              args.out = args.out.absolute()
+              info = preflight(args)
+              args.out.mkdir(mode=0o700, parents=True)
+              write(args.out / "environment.json", info)
+              with tempfile.TemporaryDirectory(prefix="s10-archive-") as tmp:
+                  archive = Path(tmp) / "sdk.tar"
+                  subprocess.run(["git", "-C", args.repo, "archive", "--format=tar", "-o", archive,
+                                  BASE, "--", DRDDS, SDK], check=True)
+                  rows = []
+                  for index in range(1, args.rounds + 1):
+                      pair = {}
+                      for candidate in ((False, True) if index % 2 else (True, False)):
+                          label = "candidate" if candidate else "baseline"
+                          print(f"Round {index} / {label}", flush=True)
+                          pair[label] = one_build(args, archive, index, candidate, info["platform"])
+                      rows.append(pair)
+                  result = compare(rows)
+              write(args.out / "summary.json", result)
+              print(json.dumps(result, indent=2))
+              print("Build-only timings. No inference, simulation, device test or bounty result.")
+
+
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("repo", type=Path, help="Git checkout containing the pinned commit")
+              parser.add_argument("out", type=Path, help="new private results directory")
+              parser.add_argument("--jobs", type=int, default=1)
+              parser.add_argument("--rounds", type=int, default=3)
+              try:
+                  main(parser.parse_args())
+              except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
+                  sys.exit(f"Benchmark incomplete: {exc}")
+          S10_PAYLOAD_81dacb51a150
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_e5272a1cec02'
+          """Reproduce the same temporary gain edit in both isolated S10 builds."""
+          import difflib
+          import hashlib
+          from pathlib import Path
+          import subprocess
+
+          BASE = "aebe93a7db39ecfec01af40ba269b8456b733d94"
+          HERE = Path(__file__).resolve().parent
+          SDK = Path("src/S10_sdk_deploy")
+          RUNNER = SDK / "run_policy/s10_policy_runner.hpp"
+          GAINS = SDK / "run_policy/s10_policy_gains.cpp"
+          MODEL = SDK / "policy/policy.onnx"
+          MODEL_SHA256 = "92db62c118c4ebad3da8bfedb89691f8caae8803966b472b4ce541e1a32f2d0d"
+          PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch"]
+
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for block in iter(lambda: stream.read(1 << 20), b""):
+                      h.update(block)
+              return h.hexdigest()
+
+
+          def apply_in_copy(root, patches):
+              command = ["git", "apply", "--whitespace=error-all"]
+              for flags in (["--check"], [], ["--reverse", "--check"]):
+                  subprocess.run(command + flags + list(patches), cwd=root, check=True)
+
+
+          def edit_fixture(root, candidate):
+              """Only used inside disposable build trees. Never deploy these variants."""
+              name = GAINS if candidate else RUNNER
+              changes = (
+                  [("{80.0f, 80.0f,", "{79.0f, 80.0f,"), ("{2.0f, 2.0f,", "{2.125f, 2.0f,")]
+                  if candidate else
+                  [("kp_ = Vec4f(80, 80,", "kp_ = Vec4f(79, 80,"),
+                   ("kd_ = Vec4f(2, 2,", "kd_ = Vec4f(2.125, 2,")]
+              )
+              path = root / name
+              old = new = path.read_text(encoding="utf-8")
+              for before, after in changes:
+                  if new.count(before) != 1:
+                      raise ValueError(f"Unexpected gain source format in {name}")
+                  new = new.replace(before, after, 1)
+              path.write_text(new, encoding="utf-8")
+              return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
+                                                  "a/" + str(name), "b/" + str(name)))
+          S10_PAYLOAD_e5272a1cec02
+          cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
+          diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
+          --- a/src/S10_sdk_deploy/CMakeLists.txt
+          +++ b/src/S10_sdk_deploy/CMakeLists.txt
+          @@ -59,7 +59,7 @@
+           
+           file(GLOB_RECURSE STATE_MACHINE_SRC "state_machine/*.c*")
+           
+          -add_executable(rl_deploy main.cpp ${STATE_MACHINE_SRC})
+          +add_executable(rl_deploy main.cpp run_policy/s10_policy_gains.cpp ${STATE_MACHINE_SRC})
+           
+           add_library(onnxruntime SHARED IMPORTED)
+           set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${THIRD_PARTY}/onnxruntime//${BUILD_PLATFORM}/lib/libonnxruntime.so")
+          diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          --- a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          +++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          @@ -13,6 +13,7 @@
+           #define PI 3.14159265358979323846
+           
+           #include "policy_runner_base.hpp"
+          +#include "s10_policy_gains.hpp"
+           #include <ctime>
+           #include <cmath>
+           #include <utility>
+          @@ -112,8 +113,9 @@
+           
+                   // 加载模型
+                   session_ = Ort::Session(env_, policy_path_.c_str(), session_options_);
+          -        kp_ = Vec4f(80, 80, 80, 0.).replicate(4, 1);
+          -        kd_ = Vec4f(2, 2, 2, 0.8).replicate(4, 1);
+          +        const auto& gains = s10_policy::gains;
+          +        kp_ = Vec4f(gains.kp).replicate(4, 1);
+          +        kd_ = Vec4f(gains.kd).replicate(4, 1);
+                   
+                   robot2policy_idx = generate_permutation(robot_order, policy_order);
+                   policy2robot_idx = generate_permutation(policy_order, robot_order);
+          diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_gains.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_gains.hpp
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/S10_sdk_deploy/run_policy/s10_policy_gains.hpp
+          @@ -0,0 +1,13 @@
+          +#pragma once
+          +
+          +namespace s10_policy {
+          +
+          +// One leg, in robot order. The definition lives outside the runner's include graph.
+          +struct Gains {
+          +    float kp[4];
+          +    float kd[4];
+          +};
+          +
+          +extern const Gains gains;
+          +
+          +}  // namespace s10_policy
+          diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_gains.cpp b/src/S10_sdk_deploy/run_policy/s10_policy_gains.cpp
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/S10_sdk_deploy/run_policy/s10_policy_gains.cpp
+          @@ -0,0 +1,11 @@
+          +#include "s10_policy_gains.hpp"
+          +
+          +namespace s10_policy {
+          +
+          +// Keep these constants in a separate translation unit to avoid rebuilding main.cpp.
+          +const Gains gains = {
+          +    {80.0f, 80.0f, 80.0f, 0.0f},
+          +    {2.0f, 2.0f, 2.0f, 0.8f},
+          +};
+          +
+          +}  // namespace s10_policy
+          S10_PAYLOAD_82a2ff8ba816
+          cat > /tmp/s10-tools/drdds-batch.patch <<'S10_PAYLOAD_bd39c50c2e46'
+          diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
+          --- a/src/drdds/CMakeLists.txt
+          +++ b/src/drdds/CMakeLists.txt
+          @@ -31,12 +31,25 @@
+           file(GLOB_RECURSE SRV_FILES RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/srv" "srv/*.srv")
+           list(TRANSFORM SRV_FILES PREPEND "srv/")
+           
+          +option(DRDDS_BATCH_GENERATED "Batch generated ROSIDL translation units" OFF)
+          +if(DRDDS_BATCH_GENERATED)
+          +  if(CMAKE_VERSION VERSION_LESS 3.16)
+          +    message(FATAL_ERROR "DRDDS_BATCH_GENERATED requires CMake 3.16 or newer")
+          +  endif()
+          +  include(cmake/BatchGenerated.cmake)
+          +  drdds_order_messages(MSG_FILES ${MSG_FILES})
+          +endif()
+          +
+           rosidl_generate_interfaces(${PROJECT_NAME}
+             ${MSG_FILES}
+             ${SRV_FILES}
+             DEPENDENCIES geometry_msgs std_msgs sensor_msgs
+           )
+           
+          +if(DRDDS_BATCH_GENERATED)
+          +  drdds_batch_generated(${PROJECT_NAME})
+          +endif()
+          +
+           ament_export_dependencies(rosidl_default_runtime)
+           ament_package()
+           
+          diff --git a/src/drdds/cmake/BatchGenerated.cmake b/src/drdds/cmake/BatchGenerated.cmake
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/drdds/cmake/BatchGenerated.cmake
+          @@ -0,0 +1,56 @@
+          +# Collect definitions before users. In a single C++ introspection translation
+          +# unit, a nested message's specialization must precede its first use.
+          +function(drdds_order_messages output)
+          +  set(pending ${ARGN})
+          +  set(ordered)
+          +  foreach(msg IN LISTS pending)
+          +    get_filename_component(name "${msg}" NAME_WE)
+          +    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+          +      "${CMAKE_CURRENT_SOURCE_DIR}/${msg}")
+          +    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${msg}" fields
+          +      REGEX "^[ \t]*(drdds/)?[A-Z]")
+          +    set(needs_${name})
+          +    foreach(field IN LISTS fields)
+          +      if(field MATCHES "^[ \t]*(drdds/)?([A-Z][a-zA-Z0-9_]*)")
+          +        list(APPEND needs_${name} "msg/${CMAKE_MATCH_2}.msg")
+          +      endif()
+          +    endforeach()
+          +  endforeach()
+          +
+          +  while(pending)
+          +    set(unresolved)
+          +    foreach(msg IN LISTS pending)
+          +      get_filename_component(name "${msg}" NAME_WE)
+          +      set(ready TRUE)
+          +      foreach(dep IN LISTS needs_${name})
+          +        if(dep IN_LIST pending)
+          +          set(ready FALSE)
+          +          break()
+          +        endif()
+          +      endforeach()
+          +      if(ready)
+          +        list(APPEND ordered "${msg}")
+          +      else()
+          +        list(APPEND unresolved "${msg}")
+          +      endif()
+          +    endforeach()
+          +    if("${pending}" STREQUAL "${unresolved}")
+          +      message(FATAL_ERROR "Unresolved drdds message dependencies: ${unresolved}")
+          +    endif()
+          +    set(pending ${unresolved})
+          +  endwhile()
+          +  set(${output} "${ordered}" PARENT_SCOPE)
+          +endfunction()
+          +
+          +# Batch Python converters only within their own shared library. Keep each
+          +# extension entry point, handwritten SDK source and other backend separate.
+          +function(drdds_batch_generated target)
+          +  foreach(suffix IN ITEMS generator_c generator_py typesupport_c typesupport_cpp
+          +      typesupport_introspection_c typesupport_introspection_cpp
+          +      typesupport_fastrtps_c typesupport_fastrtps_cpp)
+          +    set(lib "${target}__rosidl_${suffix}")
+          +    if(TARGET "${lib}")
+          +      set_target_properties("${lib}" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 0)
+          +    endif()
+          +  endforeach()
+          +endfunction()
+          S10_PAYLOAD_bd39c50c2e46
+      - name: Compare clean and equivalent gain edits
+        run: |
+          source /opt/ros/humble/setup.bash
+          python3 -B /tmp/s10-tools/benchmark_colcon.py "$GITHUB_WORKSPACE/sdk" /tmp/s10-results --jobs 2 --rounds 3
+      - name: Print retained measurement evidence
+        if: always()
+        run: |
+          python3 - <<'PYREPORT'
+          from pathlib import Path
+          root = Path('/tmp/s10-results')
+          for p in sorted(root.rglob('*')):
+              if p.is_file() and p.suffix in ('.log', '.json', '.diff'):
+                  print('\nBEGIN '+str(p.relative_to(root)))
+                  print(p.read_text(errors='replace'))
+                  print('END '+str(p.relative_to(root)))
+          PYREPORT
