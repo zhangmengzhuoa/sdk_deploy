@@ -6,6 +6,10 @@ on:
         description: Repeat paired builds and policy regression
         type: boolean
         default: true
+      profile_compile:
+        description: Diagnose compiler CPU usage instead of repeating ROS regression
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -2998,6 +3002,42 @@ jobs:
           +install(EXPORT s10_core_targets FILE s10_core-targets.cmake NAMESPACE drdds::
           +  DESTINATION share/${PROJECT_NAME}/cmake)
           S10_PAYLOAD_426272526b05
+          cat > /tmp/s10-tools/profile_compile.py <<'S10_PAYLOAD_c1cf79914f46'
+          """Transparent compiler timing for diagnostics, never an acceptance benchmark."""
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import subprocess
+          import sys
+          import time
+          
+          def main():
+              args = sys.argv[1:]
+              if not args:
+                  raise SystemExit("compiler command required")
+              root = Path(os.environ["S10_COMPILE_PROFILE_DIR"])
+              root.mkdir(mode=0o700, parents=True, exist_ok=True)
+              start = time.perf_counter()
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              completed = subprocess.run(args)
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              source = args[args.index("-c") + 1] if "-c" in args else None
+              row = {"scope": "Diagnostic compiler process; not whole-build acceptance timing",
+                     "source": source, "argv": args, "exit_code": completed.returncode,
+                     "wall_s": time.perf_counter() - start,
+                     "user_s": after.ru_utime - before.ru_utime,
+                     "system_s": after.ru_stime - before.ru_stime,
+                     "max_rss": after.ru_maxrss, "rss_units": "KiB on Linux; bytes on macOS"}
+              path = root / (str(os.getpid()) + ".json")
+              temporary = path.with_suffix(".tmp")
+              temporary.write_text(json.dumps(row, indent=2) + "\n")
+              temporary.replace(path)
+              return completed.returncode if completed.returncode >= 0 else 128 - completed.returncode
+          
+          if __name__ == "__main__":
+              sys.exit(main())
+          S10_PAYLOAD_c1cf79914f46
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -3020,7 +3060,12 @@ jobs:
           set +u
           source /opt/ros/humble/setup.bash
           set -u
-          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON
+          profile_args=()
+          if [[ "${{ inputs.profile_compile }}" == "true" ]]; then
+            export S10_COMPILE_PROFILE_DIR=/tmp/s10-compile-times
+            profile_args=("-DCMAKE_C_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_compile.py" "-DCMAKE_CXX_COMPILER_LAUNCHER=python3;/tmp/s10-tools/profile_compile.py")
+          fi
+          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON "${profile_args[@]}"
       - name: Inspect compiled main symbols
         if: ${{ !inputs.run_builds }}
         run: |
@@ -3055,7 +3100,7 @@ jobs:
           print('END_MAIN_SYMBOL_REPORT')
           S10_SYMBOLS
       - name: Validate six SDK topics on isolated localhost graph
-        if: ${{ !inputs.run_builds }}
+        if: ${{ !inputs.run_builds && !inputs.profile_compile }}
         run: |
           set -euo pipefail
           set +u
@@ -3069,8 +3114,8 @@ jobs:
           python3 - <<'PYREPORT'
           from pathlib import Path
           import base64
-          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results')):
-              prefix = 'ros/' if root.name == 's10-ros-results' else ''
+          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results'), Path('/tmp/s10-compile-times')):
+              prefix = {'s10-ros-results': 'ros/', 's10-compile-times': 'compile-profile/'}.get(root.name, '')
               for p in sorted(root.rglob('*')):
                   if p.is_file() and p.suffix in ('.log', '.json', '.diff', '.bin'):
                       name = prefix + str(p.relative_to(root)) + ('.b64' if p.suffix == '.bin' else '')
