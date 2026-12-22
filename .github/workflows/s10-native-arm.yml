@@ -1652,7 +1652,7 @@ jobs:
           mkdir -p /tmp/s10-profile
           cd /tmp/s10-profile
           git -C "$GITHUB_WORKSPACE/sdk" archive aebe93a7db39ecfec01af40ba269b8456b733d94 src/drdds src/S10_sdk_deploy | tar -xf -
-          git apply --whitespace=error-all /tmp/s10-tools/s10-incremental.patch /tmp/s10-tools/drdds-batch.patch
+          git apply --whitespace=error-all /tmp/s10-tools/s10-incremental.patch /tmp/s10-tools/drdds-batch.patch /tmp/s10-tools/gamepad-out-of-line.patch
           set +u
           source /opt/ros/humble/setup.bash
           set -u
