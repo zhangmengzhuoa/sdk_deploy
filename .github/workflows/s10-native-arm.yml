@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-tools
-          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_a3809a4b8f40'
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_3de9225ed5bf'
           """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
           
           No robot process, ROS node or model execution. Works on the pinned Git tree only.
@@ -221,13 +221,6 @@ jobs:
                   require(len(full_users) == 1 and full_users[0].endswith("interface/user_command/gamepad_interface.cpp.o.d"),
                           f"Unexpected full JSON dependencies: {full_users}")
               write(logs / (phase + "-json-dependencies.json"), dependency_report)
-              # PCH creation is in invoke()'s measured clean build. Only inspect afterward.
-              pch = {}
-              for path in sorted((work / "build").rglob("*.gch")):
-                  if path.is_file():
-                      info = path.stat()
-                      pch[str(path.relative_to(work))] = [info.st_mtime_ns, info.st_size, digest(path)]
-              write(logs / (phase + "-pch.json"), pch)
               install = work / "install"
               exe = install / PACKAGE / "lib" / PACKAGE / "rl_deploy"
               check_elf(exe, target)
@@ -291,13 +284,6 @@ jobs:
                   (logs / "gains.diff").write_text(edit_fixture(work, candidate), encoding="utf-8")
                   incremental = invoke(work, env, cmd, logs, "incremental")
                   second, new = inspect_build(work, logs, "incremental", target)
-                  old_pch = json.loads((logs / "clean-pch.json").read_text())
-                  new_pch = json.loads((logs / "incremental-pch.json").read_text())
-                  require(old_pch == new_pch, "Gain edit unexpectedly rebuilt a precompiled header")
-                  if candidate:
-                      require(old_pch, "Candidate must build its own PCH in the measured clean phase")
-                  else:
-                      require(not old_pch, "Unexpected PCH in original baseline")
                   require(first["rl_deploy_sha256"] != second["rl_deploy_sha256"],
                           "Installed rl_deploy did not change after gain edit")
                   for key in ("libraries", "interfaces"):
@@ -367,8 +353,8 @@ jobs:
                   main(parser.parse_args())
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
-          S10_PAYLOAD_a3809a4b8f40
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_3a0b7c5586d6'
+          S10_PAYLOAD_3de9225ed5bf
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_424bbe6b1804'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -385,7 +371,7 @@ jobs:
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
                      HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
                      HERE / "serialized-dds.patch", HERE / "json-forward.patch",
-                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch", HERE / "fresh-core-pch.patch"]
+                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch", HERE / "ros-implementation-boundary.patch"]
           
           
           def digest(path):
@@ -424,7 +410,8 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_3a0b7c5586d6
+          
+          S10_PAYLOAD_424bbe6b1804
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -1649,7 +1636,7 @@ jobs:
           }
           #endif
           #include "s10_policy_runner.hpp"
-
+          
           int main(int argc, char** argv) {
               if (argc != 3) return 2;
               std::ofstream out(argv[2], std::ios::binary);
@@ -1682,6 +1669,7 @@ jobs:
               out.close();
               std::cout << OrtGetApiBase()->GetVersionString() << "\n";
           }
+          
           S10_PAYLOAD_2477b5a850be
           cat > /tmp/s10-tools/policy-out-of-line.patch <<'S10_PAYLOAD_e23de6f5bab6'
           diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
@@ -2306,7 +2294,7 @@ jobs:
           +
           +}  // namespace s10_dds
           S10_PAYLOAD_0536519409b1
-          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_2c3a3f1c3c29'
+          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_7087381d1d7d'
           """Build original and adapted interfaces, then exercise six localhost DDS topics.
           
           Run only in the isolated cloud Humble fixture. The upstream constructors publish
@@ -2344,9 +2332,6 @@ jobs:
             target_compile_definitions(loopback PRIVATE S10_SERIALIZED_DDS)
           endif()
           ament_target_dependencies(loopback rclcpp drdds std_msgs)
-          if(EXISTS "${S10_SOURCE}/include/utils/s10_core_pch.hpp")
-            target_precompile_headers(loopback PRIVATE "${S10_SOURCE}/include/utils/s10_core_pch.hpp")
-          endif()
           '''
           
           
@@ -2419,9 +2404,10 @@ jobs:
               parser.add_argument("candidate", type=lambda x: Path(x).resolve())
               parser.add_argument("out", type=lambda x: Path(x).resolve())
               run(parser.parse_args())
-          S10_PAYLOAD_2c3a3f1c3c29
-          cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_PAYLOAD_10c9d56c68c8'
+          S10_PAYLOAD_7087381d1d7d
+          cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_PAYLOAD_81d024070c76'
           // Synthetic localhost-only DDS regression. Never starts a state machine or robot.
+          #include "rclcpp/rclcpp.hpp"
           #include "common_types.h"
           #include "basic_function.hpp"
           using namespace types;
@@ -2613,7 +2599,7 @@ jobs:
               std::cout << "S10_LOCALHOST_LOOPBACK_OK" << std::endl;
               return 0;
           }
-          S10_PAYLOAD_10c9d56c68c8
+          S10_PAYLOAD_81d024070c76
           cat > /tmp/s10-tools/json-forward.patch <<'S10_PAYLOAD_a3850cbc6cbe'
           diff --git a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp b/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
           --- a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
@@ -3144,34 +3130,459 @@ jobs:
            if(S10_PIPELINE_BUILD)
              ament_package(CONFIG_EXTRAS "cmake/s10_core-config.cmake")
           S10_PAYLOAD_4a9b2fa4302c
-          cat > /tmp/s10-tools/fresh-core-pch.patch <<'S10_PAYLOAD_322176e75698'
-          diff --git a/src/drdds/cmake/s10_core.cmake b/src/drdds/cmake/s10_core.cmake
-          --- a/src/drdds/cmake/s10_core.cmake
-          +++ b/src/drdds/cmake/s10_core.cmake
-          @@ -35,6 +35,13 @@
-             "${CMAKE_CURRENT_BINARY_DIR}/rosidl_generator_cpp"
-           )
-           ament_target_dependencies(s10_build_core rclcpp std_msgs geometry_msgs sensor_msgs)
-          +# This PCH is generated inside this same clean, measured build; never imported.
-          +if(NOT CMAKE_VERSION VERSION_LESS 3.16)
-          +  target_precompile_headers(s10_build_core PRIVATE
-          +    "${S10_ROOT}/include/utils/s10_core_pch.hpp")
-          +  set_source_files_properties("${S10_ROOT}/run_policy/s10_policy_gains.cpp"
-          +    ${S10_GAMEPAD_SOURCES} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-          +endif()
-           # Only C++ headers gate SDK compilation. Every typesupport target still builds.
-           add_dependencies(s10_build_core ${PROJECT_NAME}__rosidl_generator_cpp)
-           install(TARGETS s10_build_core EXPORT s10_core_targets ARCHIVE DESTINATION lib)
-          diff --git a/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp b/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp
-          new file mode 100644
+          cat > /tmp/s10-tools/ros-implementation-boundary.patch <<'S10_PAYLOAD_1602b7a082dd'
+          --- a/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
+          +++ b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
+          @@ -1,103 +1,103 @@
+           // Optional SDK transport adapter. BSD-3-Clause; see repository LICENSE.
+           #pragma once
+           
+          +#if defined(S10_SERIALIZED_DDS)
+          +#include <cstddef>
+           #include <functional>
+           #include <memory>
+          -#include <stdexcept>
+           #include <string>
+           #include <utility>
+          -#include "rclcpp/rclcpp.hpp"
+          +#include "rosidl_runtime_cpp/traits.hpp"
+          +#include "rosidl_typesupport_cpp/message_type_support.hpp"
+           
+          -#if defined(S10_SERIALIZED_DDS)
+          -#include "rclcpp/generic_publisher.hpp"
+          -#include "rclcpp/generic_subscription.hpp"
+          -#include "rclcpp/serialization.hpp"
+          -#include "rclcpp/serialized_message.hpp"
+          -#include "rosidl_runtime_cpp/traits.hpp"
+          -#endif
+          +namespace rclcpp {
+          +class Node;
+          +class QoS;
+          +class GenericSubscription;
+          +class SerializedMessage;
+          +class SerializationBase;
+          +}
+           
+           namespace s10_dds {
+          +using NodePtr = std::shared_ptr<rclcpp::Node>;
+          +using SerializedCallback = std::function<void(std::shared_ptr<rclcpp::SerializedMessage>)>;
+          +using CodecPtr = std::shared_ptr<rclcpp::SerializationBase>;
+           
+          -#if defined(S10_SERIALIZED_DDS)
+          +void require_inter_process(const NodePtr& node);
+          +CodecPtr make_codec(const rosidl_message_type_support_t* support);
+          +void decode_message(const CodecPtr& codec,
+          +                    const std::shared_ptr<rclcpp::SerializedMessage>& wire, void* decoded);
+          +std::shared_ptr<rclcpp::GenericSubscription> create_generic_subscription_bridge(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    const rclcpp::QoS& qos, SerializedCallback callback);
+          +std::shared_ptr<rclcpp::GenericSubscription> create_generic_subscription_bridge(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    std::size_t depth, SerializedCallback callback);
+           
+          -// The SDK's RobotInterface creates a default inter-process node. Preserve the
+          -// ordinary typed implementation when this opt-in mode is disabled; generic ROS
+          -// endpoints do not support intra-process delivery or message loaning.
+          -inline void require_inter_process(const rclcpp::Node::SharedPtr& node) {
+          -    if (node->get_node_options().use_intra_process_comms()) {
+          -        throw std::invalid_argument("Disable S10_SERIALIZED_DDS for intra-process nodes");
+          -    }
+          -}
+          +// Own the untyped ROS publisher and the official immutable type-support codec
+          +// behind this non-template boundary. Each publish still allocates its own wire.
+          +class PublisherEndpoint {
+          +public:
+          +    PublisherEndpoint(const NodePtr&, const std::string&, const std::string&,
+          +                      const rosidl_message_type_support_t*, const rclcpp::QoS&);
+          +    PublisherEndpoint(const NodePtr&, const std::string&, const std::string&,
+          +                      const rosidl_message_type_support_t*, std::size_t);
+          +    std::size_t get_subscription_count() const;
+          +    rclcpp::QoS get_actual_qos() const;
+          +    const char* get_topic_name() const;
+           
+          -// Cold endpoint construction lives in one translation unit. Typed codecs and
+          -// steady-state publish/callback paths below keep the original implementation.
+          -using SerializedCallback = std::function<void(std::shared_ptr<rclcpp::SerializedMessage>)>;
+          -rclcpp::GenericPublisher::SharedPtr create_generic_publisher_bridge(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const std::string& message_type, const rclcpp::QoS& qos);
+          -rclcpp::GenericSubscription::SharedPtr create_generic_subscription_bridge(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const std::string& message_type, const rclcpp::QoS& qos,
+          -    SerializedCallback callback);
+          +protected:
+          +    void publish_message(const void* message) const;
+          +
+          +private:
+          +    struct Impl;
+          +    std::shared_ptr<Impl> impl_;
+          +};
+           
+           template<class Message>
+           using Subscription = rclcpp::GenericSubscription;
+           
+           template<class Message>
+          -class Publisher {
+          +class Publisher : public PublisherEndpoint {
+           public:
+               using SharedPtr = std::shared_ptr<Publisher<Message>>;
+          +    template<class Qos>
+          +    Publisher(const NodePtr& node, const std::string& topic, const Qos& qos)
+          +        : PublisherEndpoint(node, topic, rosidl_generator_traits::name<Message>(),
+          +              rosidl_typesupport_cpp::get_message_type_support_handle<Message>(), qos) {}
+           
+          -    Publisher(const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -              const rclcpp::QoS& qos) {
+          -        require_inter_process(node);
+          -        publisher_ = create_generic_publisher_bridge(
+          -            node, topic, rosidl_generator_traits::name<Message>(), qos);
+          -    }
+          -
+          -    void publish(const Message& message) const {
+          -        // A per-call buffer retains the typed publisher's concurrent-call
+          -        // behavior. The ROS typesupport performs the actual wire conversion.
+          -        rclcpp::SerializedMessage wire;
+          -        serialization_.serialize_message(&message, &wire);
+          -        publisher_->publish(wire);
+          -    }
+          -
+          -    std::size_t get_subscription_count() const {
+          -        return publisher_->get_subscription_count();
+          -    }
+          -    rclcpp::QoS get_actual_qos() const { return publisher_->get_actual_qos(); }
+          -    const char* get_topic_name() const { return publisher_->get_topic_name(); }
+          -
+          -private:
+          -    rclcpp::Serialization<Message> serialization_;
+          -    rclcpp::GenericPublisher::SharedPtr publisher_;
+          +    void publish(const Message& message) const { publish_message(&message); }
+           };
+           
+          -template<class Message, class Callback>
+          -typename Subscription<Message>::SharedPtr create_subscription(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const rclcpp::QoS& qos, Callback&& callback) {
+          +template<class Message, class Qos, class Callback>
+          +std::shared_ptr<Subscription<Message>> create_subscription(
+          +    const NodePtr& node, const std::string& topic, const Qos& qos, Callback&& callback) {
+               require_inter_process(node);
+          -    auto codec = std::make_shared<rclcpp::Serialization<Message>>();
+          +    auto codec = make_codec(rosidl_typesupport_cpp::get_message_type_support_handle<Message>());
+               return create_generic_subscription_bridge(
+                   node, topic, rosidl_generator_traits::name<Message>(), qos,
+                   [codec, callback = std::forward<Callback>(callback)](
+                       std::shared_ptr<rclcpp::SerializedMessage> wire) {
+                       auto decoded = std::make_shared<Message>();
+          -            codec->deserialize_message(wire.get(), decoded.get());
+          +            decode_message(codec, wire, decoded.get());
+                       callback(decoded);
+                   });
+           }
+           
+          -template<class Message>
+          +template<class Message, class Qos>
+           typename Publisher<Message>::SharedPtr create_publisher(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const rclcpp::QoS& qos) {
+          +    const NodePtr& node, const std::string& topic, const Qos& qos) {
+               return std::make_shared<Publisher<Message>>(node, topic, qos);
+           }
+          +}  // namespace s10_dds
+           
+           #else
+          +#include "rclcpp/rclcpp.hpp"
+          +#include <functional>
+          +#include <memory>
+          +#include <string>
+          +#include <utility>
+          +namespace s10_dds {
+           
+           template<class Message>
+           using Subscription = rclcpp::Subscription<Message>;
+          @@ -119,6 +119,6 @@
+               return node->create_publisher<Message>(topic, qos);
+           }
+           
+          -#endif
+           
+           }  // namespace s10_dds
+          +#endif
           --- /dev/null
-          +++ b/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp
-          @@ -0,0 +1,4 @@
-          +// Build-only header aggregate. BSD-3-Clause; see repository LICENSE.
+          +++ b/src/S10_sdk_deploy/include/utils/s10_ros_runtime.hpp
+          @@ -0,0 +1,14 @@
+          +// ROS lifecycle boundary. BSD-3-Clause; see repository LICENSE.
           +#pragma once
-          +#include <Eigen/Dense>
-          +#include <rclcpp/rclcpp.hpp>
-          S10_PAYLOAD_322176e75698
+          +#include <memory>
+          +#include "builtin_interfaces/msg/time.hpp"
+          +namespace rclcpp { class Node; }
+          +namespace s10_ros {
+          +void init();
+          +void shutdown();
+          +bool ok();
+          +std::shared_ptr<rclcpp::Node> make_default_node();
+          +void spin(const std::shared_ptr<rclcpp::Node>& node);
+          +void spin_some(const std::shared_ptr<rclcpp::Node>& node);
+          +double timestamp_seconds(const builtin_interfaces::msg::Time& stamp);
+          +}
+          --- a/src/S10_sdk_deploy/interface/network/s10_dds_transport.cpp
+          +++ b/src/S10_sdk_deploy/interface/network/s10_dds_transport.cpp
+          @@ -1,21 +1,89 @@
+           // Optional SDK transport adapter. BSD-3-Clause; see repository LICENSE.
+          +#include "rclcpp/rclcpp.hpp"
+          +#include "s10_dds_transport.hpp"
+          +#include "s10_ros_runtime.hpp"
+          +
+          +namespace s10_ros {
+          +void init() { rclcpp::init(0, 0); }
+          +void shutdown() { rclcpp::shutdown(); }
+          +bool ok() { return rclcpp::ok(); }
+          +std::shared_ptr<rclcpp::Node> make_default_node() {
+          +    return std::make_shared<rclcpp::Node>("rl_deploy");
+          +}
+          +void spin(const std::shared_ptr<rclcpp::Node>& node) { rclcpp::spin(node); }
+          +void spin_some(const std::shared_ptr<rclcpp::Node>& node) { rclcpp::spin_some(node); }
+          +double timestamp_seconds(const builtin_interfaces::msg::Time& stamp) {
+          +    return rclcpp::Time(stamp).seconds();
+          +}
+          +}
+          +
+           #if defined(S10_SERIALIZED_DDS)
+          -#include "s10_dds_transport.hpp"
+          +#include "rclcpp/serialization.hpp"
+          +#include "rclcpp/serialized_message.hpp"
+          +#include "rclcpp/generic_publisher.hpp"
+          +#include "rclcpp/generic_subscription.hpp"
+          +#include <stdexcept>
+           
+           namespace s10_dds {
+          -
+          -rclcpp::GenericPublisher::SharedPtr create_generic_publisher_bridge(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const std::string& message_type, const rclcpp::QoS& qos) {
+          -    return node->create_generic_publisher(topic, message_type, qos);
+          +void require_inter_process(const NodePtr& node) {
+          +    if (node->get_node_options().use_intra_process_comms()) {
+          +        throw std::invalid_argument("Disable S10_SERIALIZED_DDS for intra-process nodes");
+          +    }
+           }
+           
+          -rclcpp::GenericSubscription::SharedPtr create_generic_subscription_bridge(
+          -    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          -    const std::string& message_type, const rclcpp::QoS& qos,
+          -    SerializedCallback callback) {
+          +CodecPtr make_codec(const rosidl_message_type_support_t* support) {
+          +    return std::make_shared<rclcpp::SerializationBase>(support);
+          +}
+          +
+          +void decode_message(const CodecPtr& codec,
+          +                    const std::shared_ptr<rclcpp::SerializedMessage>& wire, void* decoded) {
+          +    codec->deserialize_message(wire.get(), decoded);
+          +}
+          +
+          +struct PublisherEndpoint::Impl {
+          +    rclcpp::SerializationBase codec;
+          +    rclcpp::GenericPublisher::SharedPtr publisher;
+          +    explicit Impl(const rosidl_message_type_support_t* support) : codec(support) {}
+          +};
+          +
+          +PublisherEndpoint::PublisherEndpoint(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    const rosidl_message_type_support_t* support, const rclcpp::QoS& qos)
+          +    : impl_(std::make_shared<Impl>(support)) {
+          +    require_inter_process(node);
+          +    impl_->publisher = node->create_generic_publisher(topic, message_type, qos);
+          +}
+          +
+          +PublisherEndpoint::PublisherEndpoint(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    const rosidl_message_type_support_t* support, std::size_t depth)
+          +    : PublisherEndpoint(node, topic, message_type, support, rclcpp::QoS(depth)) {}
+          +
+          +void PublisherEndpoint::publish_message(const void* message) const {
+          +    rclcpp::SerializedMessage wire;
+          +    impl_->codec.serialize_message(message, &wire);
+          +    impl_->publisher->publish(wire);
+          +}
+          +std::size_t PublisherEndpoint::get_subscription_count() const {
+          +    return impl_->publisher->get_subscription_count();
+          +}
+          +rclcpp::QoS PublisherEndpoint::get_actual_qos() const {
+          +    return impl_->publisher->get_actual_qos();
+          +}
+          +const char* PublisherEndpoint::get_topic_name() const {
+          +    return impl_->publisher->get_topic_name();
+          +}
+          +
+          +std::shared_ptr<rclcpp::GenericSubscription> create_generic_subscription_bridge(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    const rclcpp::QoS& qos, SerializedCallback callback) {
+               return node->create_generic_subscription(topic, message_type, qos, std::move(callback));
+           }
+          -
+          +std::shared_ptr<rclcpp::GenericSubscription> create_generic_subscription_bridge(
+          +    const NodePtr& node, const std::string& topic, const std::string& message_type,
+          +    std::size_t depth, SerializedCallback callback) {
+          +    return create_generic_subscription_bridge(node, topic, message_type,
+          +                                             rclcpp::QoS(depth), std::move(callback));
+          +}
+           }  // namespace s10_dds
+           #endif
+          --- a/src/S10_sdk_deploy/interface/robot/robot_interface.h
+          +++ b/src/S10_sdk_deploy/interface/robot/robot_interface.h
+          @@ -12,7 +12,7 @@
+           
+           #include "common_types.h"
+           #include <atomic>
+          -#include "rclcpp/rclcpp.hpp"
+          +#include "s10_ros_runtime.hpp"
+           using namespace types;
+           
+           namespace interface{
+          @@ -30,7 +30,7 @@
+               RobotInterface(const std::string& robot_name, int dof_num):robot_name_(robot_name), dof_num_(dof_num){
+                   start_flag_ = true;
+                   joint_cmd_ = Eigen::Matrix<float, Eigen::Dynamic, 5>::Zero(dof_num_, 5);
+          -        node_ = std::make_shared<rclcpp::Node>("rl_deploy");
+          +        node_ = s10_ros::make_default_node();
+           
+               }
+               virtual ~RobotInterface(){};
+          @@ -39,9 +39,9 @@
+               const int dof_num_;
+               Eigen::Matrix<float, Eigen::Dynamic, 5> joint_cmd_;
+               std::atomic<bool> start_flag_;
+          -    rclcpp::Node::SharedPtr node_;
+          +    std::shared_ptr<rclcpp::Node> node_;
+           
+          -    rclcpp::Node::SharedPtr get_node() {
+          +    std::shared_ptr<rclcpp::Node> get_node() {
+                   return node_;
+               }
+               /**
+          --- a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
+          +++ b/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
+          @@ -15,7 +15,6 @@
+           #include "s10_dds_transport.hpp"
+           #include "drdds/msg/steer.hpp"
+           #include "std_msgs/msg/string.hpp"
+          -#include "rclcpp/rclcpp.hpp"
+           
+           #include <chrono>
+           #include <cstring>
+          @@ -29,9 +28,9 @@
+           
+           class DdsCommandInterface : public UserCommandInterface {
+           private:
+          -    rclcpp::Node::SharedPtr node_;
+          -    s10_dds::Subscription<drdds::msg::Steer>::SharedPtr steer_sub_;
+          -    s10_dds::Subscription<std_msgs::msg::String>::SharedPtr key_sub_;
+          +    std::shared_ptr<rclcpp::Node> node_;
+          +    std::shared_ptr<s10_dds::Subscription<drdds::msg::Steer>> steer_sub_;
+          +    std::shared_ptr<s10_dds::Subscription<std_msgs::msg::String>> key_sub_;
+           
+               std::mutex cmd_mutex_;
+           
+          @@ -108,7 +107,7 @@
+                * @brief 设置 ROS 2 节点（需在 Start 前调用）
+                * @param node  共享的 rclcpp 节点指针
+                */
+          -    void SetNode(rclcpp::Node::SharedPtr node) {
+          +    void SetNode(std::shared_ptr<rclcpp::Node> node) {
+                   node_ = node;
+               }
+           
+          --- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+          +++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+          @@ -51,9 +51,9 @@
+               float remain_bat;
+           
+               s10_dds::Publisher<drdds::msg::JointsDataCmd>::SharedPtr joint_cmd_pub_;
+          -    s10_dds::Subscription<drdds::msg::JointsData>::SharedPtr joint_data_sub_;
+          -    s10_dds::Subscription<drdds::msg::ImuData>::SharedPtr imu_data_sub_;
+          -    s10_dds::Subscription<drdds::msg::BatteryData>::SharedPtr health_data_sub_;
+          +    std::shared_ptr<s10_dds::Subscription<drdds::msg::JointsData>> joint_data_sub_;
+          +    std::shared_ptr<s10_dds::Subscription<drdds::msg::ImuData>> imu_data_sub_;
+          +    std::shared_ptr<s10_dds::Subscription<drdds::msg::BatteryData>> health_data_sub_;
+           
+           
+               bool IsDataUpdatedFinished() {
+          @@ -74,7 +74,7 @@
+                   while (!IsDataUpdatedFinished()) {
+                       ++cnt;
+                       this->RefreshRobotData();
+          -            rclcpp::spin_some(this->get_node());
+          +            s10_ros::spin_some(this->get_node());
+                       current_joint_pos = this->GetJointPosition();
+           
+                       for (int i = 0; i < dof_num_; ++i) {
+          @@ -260,14 +260,14 @@
+                       driver_status_[i] = msg->data.joints_data[i].status_word;
+                       joint_data_id_[i] = uint16_t(run_cnt_);
+                   }
+          -        ri_ts_ = rclcpp::Time(msg->header.stamp).seconds();
+          +        ri_ts_ = s10_ros::timestamp_seconds(msg->header.stamp);
+               }
+           
+               void HandlerIMU(const drdds::msg::ImuData::SharedPtr msg) {
+                   rpy_ = Vec3f(Deg2Rad(msg->data.roll), Deg2Rad(msg->data.pitch), Deg2Rad(msg->data.yaw));
+                   acc_ << msg->data.acc_x, msg->data.acc_y, msg->data.acc_z;
+                   omega_body_ << msg->data.omega_x, msg->data.omega_y, msg->data.omega_z;
+          -        imu_ts_ = rclcpp::Time(msg->header.stamp).seconds();
+          +        imu_ts_ = s10_ros::timestamp_seconds(msg->header.stamp);
+               }
+           
+               void HandlerHealth(const drdds::msg::BatteryData::SharedPtr msg) {
+          --- a/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp
+          +++ b/src/S10_sdk_deploy/interface/robot/hardware/s10_interface.hpp
+          @@ -16,7 +16,7 @@
+                       ++cnt;
+                       usleep(1000);
+           
+          -            rclcpp::spin_some(this->get_node());
+          +            s10_ros::spin_some(this->get_node());
+                       current_joint_pos = this->GetJointPosition();
+                       for (int i = 0; i < dof_num_; ++i) {
+                           if (!data_updated_[i] && current_joint_pos(i) != last_joint_pos(i) &&
+          --- a/src/S10_sdk_deploy/state_machine/state_machine_base.h
+          +++ b/src/S10_sdk_deploy/state_machine/state_machine_base.h
+          @@ -108,7 +108,7 @@
+           
+               virtual void Run() {
+                   run_thread_ = std::thread(&StateMachineBase::RunThread, this);
+          -        rclcpp::spin(ri_ptr_->get_node());
+          +        s10_ros::spin(ri_ptr_->get_node());
+           
+                   if (run_thread_.joinable()) 
+                       run_thread_.join();
+          @@ -118,7 +118,7 @@
+                   set_timer.time_init(5);
+                   startTime = set_timer.get_start_time();
+           
+          -        while (rclcpp::ok()) {
+          +        while (s10_ros::ok()) {
+                       if (set_timer.time_interrupt()) {
+                           ri_ptr_->RefreshRobotData();
+           
+          --- a/src/S10_sdk_deploy/main.cpp
+          +++ b/src/S10_sdk_deploy/main.cpp
+          @@ -13,7 +13,7 @@
+           
+           int main(){
+               std::cout << "State Machine Start Running" << std::endl;
+          -    rclcpp::init(0, 0);
+          +    s10_ros::init();
+               //KeyBoard control
+               std::shared_ptr<StateMachineBase> fsm = std::make_shared<qw::QwStateMachine>(RobotName::S10, RemoteCommandType::kKeyBoard);
+               //Gamepad control (UDP)
+          @@ -25,6 +25,6 @@
+               fsm->Run();
+               fsm->Stop();
+           
+          -    rclcpp::shutdown();
+          +    s10_ros::shutdown();
+               return 0;
+           }
+          S10_PAYLOAD_1602b7a082dd
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -3195,6 +3606,21 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON
+      - name: Check main no longer parses rclcpp
+        if: ${{ !inputs.run_builds }}
+        run: |
+          python3 - <<'S10_DEPENDENCIES'
+          import json
+          from pathlib import Path
+          root = Path('/tmp/s10-profile/build/drdds/CMakeFiles/s10_build_core.dir')
+          matches = list(root.rglob('main.cpp.o.d'))
+          assert len(matches) == 1, matches
+          data = matches[0].read_text().replace('\\\n', ' ')
+          dependencies = data.split()
+          heavy = [p for p in dependencies if '/rclcpp/' in p]
+          assert not heavy, heavy
+          print('S10_MAIN_RCLCPP_HEADER_FREE', json.dumps({'rclcpp_headers': heavy}))
+          S10_DEPENDENCIES
       - name: Inspect compiled main symbols
         if: ${{ !inputs.run_builds }}
         run: |
