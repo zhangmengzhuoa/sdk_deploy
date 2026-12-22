@@ -333,13 +333,13 @@ jobs:
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
           S10_PAYLOAD_81dacb51a150
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_8385daf2e647'
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_8e69ff401a5a'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
           from pathlib import Path
           import subprocess
-
+          
           BASE = "aebe93a7db39ecfec01af40ba269b8456b733d94"
           HERE = Path(__file__).resolve().parent
           SDK = Path("src/S10_sdk_deploy")
@@ -348,23 +348,27 @@ jobs:
           MODEL = SDK / "policy/policy.onnx"
           MODEL_SHA256 = "92db62c118c4ebad3da8bfedb89691f8caae8803966b472b4ce541e1a32f2d0d"
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
-                     HERE / "gamepad-out-of-line.patch"]
-
-
+                     HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch"]
+          
+          
           def digest(path):
               h = hashlib.sha256()
               with path.open("rb") as stream:
                   for block in iter(lambda: stream.read(1 << 20), b""):
                       h.update(block)
               return h.hexdigest()
-
-
+          
+          
           def apply_in_copy(root, patches):
+              # The policy split depends on the earlier gain extraction. Validate and
+              # apply in order inside the disposable fixture, rather than asking Git
+              # to check all dependent diffs against the original tree at once.
               command = ["git", "apply", "--whitespace=error-all"]
-              for flags in (["--check"], [], ["--reverse", "--check", "--whitespace=nowarn"]):
-                  subprocess.run(command + flags + list(patches), cwd=root, check=True)
-
-
+              for patch in patches:
+                  subprocess.run(command + ["--check", str(patch)], cwd=root, check=True)
+                  subprocess.run(command + [str(patch)], cwd=root, check=True)
+          
+          
           def edit_fixture(root, candidate):
               """Only used inside disposable build trees. Never deploy these variants."""
               name = GAINS if candidate else RUNNER
@@ -383,7 +387,7 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_8385daf2e647
+          S10_PAYLOAD_8e69ff401a5a
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -1415,7 +1419,7 @@ jobs:
            set(GAMEPAD_SDK_PATH "${THIRD_PARTY}/gamepad")
            include_directories(${GAMEPAD_SDK_PATH}/include)
           S10_PAYLOAD_817726cc0d8b
-          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_1f4ae889b45e'
+          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_5ce88582f9f8'
           """Run the upstream S10 policy against synthetic input, without ROS or hardware."""
           import argparse
           import hashlib
@@ -1432,16 +1436,16 @@ jobs:
           from pathlib import Path
           from s10_fixture import (BASE, GAINS, HERE, MODEL, MODEL_SHA256, PATCHES, RUNNER,
                                    SDK, apply_in_copy, digest, edit_fixture)
-
+          
           STEPS = 153
           FRAME = struct.Struct("=80f")
-
-
+          
+          
           def require(ok, reason):
               if not ok:
                   raise RuntimeError(reason)
-
-
+          
+          
           def compare(ref, trial, adjusted):
               require(len(ref) == len(trial) == 2 * STEPS * FRAME.size, "Unexpected trace size")
               require(ref == trial, "Baseline and candidate action bytes differ")
@@ -1458,15 +1462,15 @@ jobs:
                                   f"Unexpected gain at frame {n}, field {pos}")
               require(ref[:STEPS * FRAME.size] != ref[STEPS * FRAME.size:], "Identical scenarios")
               return hashlib.sha256(trial).hexdigest()
-
-
+          
+          
           def check_delta(default, changed):
               indices = {0, 4, 8, 12, 16, 20, 24, 28}
               for n, (old, new) in enumerate(zip(FRAME.iter_unpack(default), FRAME.iter_unpack(changed))):
                   different = {j for j, pair in enumerate(zip(old, new)) if pair[0] != pair[1]}
                   require(different == indices, f"Unexpected changed fields at frame {n}: {different}")
-
-
+          
+          
           def setup(args, root, candidate):
               sdk = root / SDK
               files = (RUNNER, SDK / "CMakeLists.txt", SDK / "run_policy/policy_runner_base.hpp",
@@ -1476,7 +1480,7 @@ jobs:
                   (root / rel).parent.mkdir(exist_ok=True, parents=True)
                   shutil.copyfile(args.repo / rel, root / rel)
               if candidate:
-                  apply_in_copy(root, PATCHES[:1])
+                  apply_in_copy(root, [PATCHES[0], PATCHES[-1]])
               if sys.platform == "darwin":
                   # Only these two unused includes in common_types.h are Linux-specific.
                   header = sdk / "include/types/common_types.h"
@@ -1487,6 +1491,7 @@ jobs:
                       content = content.replace(line, "")
                   header.write_text(content)
               shutil.copyfile(HERE / "policy_probe.cpp", root / "probe.cpp")
+              shutil.copyfile(HERE / "darwin_clock_compat.hpp", root / "policy_compat.hpp")
               (root / "eigen").symlink_to(args.eigen, target_is_directory=True)
               (root / "ort").symlink_to(args.ort_headers, target_is_directory=True)
               (root / "native").mkdir()
@@ -1495,19 +1500,23 @@ jobs:
                   (root / "native" / name).symlink_to(args.runtime)
               (root / "library").symlink_to(args.runtime)
               (root / "Makefile").write_text(
-                  "CXXFLAGS = -std=c++17 -O2 -MMD -MP\n"
+                  "CXXFLAGS = -std=c++17 -O3 -MMD -MP\n"
                   "CPPFLAGS = -Iort -Ieigen -Isrc/S10_sdk_deploy/run_policy "
                   "-Isrc/S10_sdk_deploy/include/types -Isrc/S10_sdk_deploy/include/utils\n"
-                  "OBJECTS = probe.o" + (" gains.o" if candidate else "") + "\n"
+                  "OBJECTS = probe.o" + (" gains.o policy.o" if candidate else "") + "\n"
                   "probe: $(OBJECTS)\n"
                   '\t$(CXX) $^ ./library -Wl,-rpath,"$(CURDIR)/native" -o $@\n'
                   "probe.o: probe.cpp\n"
                   "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@\n"
                   "gains.o: " + str(GAINS) + "\n"
                   "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@\n"
+                  "policy.o: " + str(SDK / "run_policy/s10_policy_runner.cpp") + "\n"
+                  "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) " +
+                  ("-include policy_compat.hpp " if sys.platform == "darwin" else "") +
+                  "-c $< -o $@\n"
                   "-include $(OBJECTS:.o=.d)\n")
-
-
+          
+          
           def measure(args, scratch, candidate):
               root = scratch / ("candidate" if candidate else "baseline")
               setup(args, root, candidate)
@@ -1543,8 +1552,8 @@ jobs:
                   traces.append(out.read_bytes())
               stats["runtime_reported"] = version
               return traces, stats
-
-
+          
+          
           def run(args):
               args.repo = args.repo.resolve()
               args.runtime = args.runtime.resolve()
@@ -1559,11 +1568,12 @@ jobs:
                   "platform": [sys.platform, platform.machine()],
                   "compiler": subprocess.check_output([os.getenv("CXX", "c++"), "--version"],
                                                       text=True).splitlines()[0],
-                  "compiler_flags": "-std=c++17 -O2 -MMD -MP, make -j1, CCACHE_DISABLE=1",
+                  "compiler_flags": "-std=c++17 -O3 -MMD -MP, make -j1, CCACHE_DISABLE=1",
                   "darwin_omits_unused_timerfd_and_epoll_in_copy": sys.platform == "darwin",
                   "darwin_clock_id_overload_in_probe": sys.platform == "darwin",
                   "frames_per_variant": 2 * STEPS, "floats_per_frame": 80,
-                  "sha256": {p.name: digest(p) for p in (HERE / "policy_probe.cpp", PATCHES[0],
+                  "sha256": {p.name: digest(p) for p in (HERE / "policy_probe.cpp", PATCHES[0], PATCHES[-1],
+                             HERE / "darwin_clock_compat.hpp",
                              HERE / "s10_fixture.py", Path(__file__), args.repo / RUNNER,
                              args.ort_headers / "onnxruntime_c_api.h")},
               }
@@ -1576,8 +1586,8 @@ jobs:
                   report["expected_gain_changes_per_frame"] = 8
                   report["identical_floats_per_comparison"] = len(variant[0]) // 4
               print(json.dumps(report, indent=2))
-
-
+          
+          
           if __name__ == "__main__":
               parser = argparse.ArgumentParser(description=__doc__)
               parser.add_argument("repo", type=Path, help="upstream source checkout")
@@ -1585,7 +1595,7 @@ jobs:
               parser.add_argument("--eigen", type=Path)
               parser.add_argument("--ort-headers", type=Path)
               run(parser.parse_args())
-          S10_PAYLOAD_1f4ae889b45e
+          S10_PAYLOAD_5ce88582f9f8
           cat > /tmp/s10-tools/policy_probe.cpp <<'S10_PAYLOAD_2477b5a850be'
           // Offline policy regression. No ROS nodes, hardware interfaces, state machine or network.
           #include <cmath>
@@ -1634,6 +1644,414 @@ jobs:
               std::cout << OrtGetApiBase()->GetVersionString() << "\n";
           }
           S10_PAYLOAD_2477b5a850be
+          cat > /tmp/s10-tools/policy-out-of-line.patch <<'S10_PAYLOAD_e23de6f5bab6'
+          diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          --- a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          +++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
+          @@ -85,184 +85,24 @@
+               int stop_count = 1000;
+           
+           public:
+          -    S10PolicyRunner(const std::string &policy_name, const std::string &policy_path) :
+          -            PolicyRunnerBase(policy_name), policy_path_(policy_path),env_(ORT_LOGGING_LEVEL_WARNING, "S10PolicyRunner"),
+          -            session_options_{},
+          -            session_{nullptr},
+          -            memory_info(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
+          +    S10PolicyRunner(const std::string &policy_name, const std::string &policy_path);
+           
+          -        dof_default_eigen_policy.setZero(action_dim);
+          -        dof_default_eigen_robot.setZero(action_dim);
+          -        dof_default_eigen_policy << 0.05, -0.35,  0.65, 
+          -                                    -0.05, -0.35,  0.65,  
+          -                                    0.05,  0.35, -0.65,  
+          -                                    -0.05,  0.35, -0.65, 
+          -                                    0.0, 0.0, 0.0, 0.0;
+          -        dof_default_eigen_robot << 0.05, -0.35,  0.65, 0.0,
+          -                                   -0.05, -0.35,  0.65, 0.0,
+          -                                   0.05,  0.35, -0.65, 0.0,
+          -                                   -0.05,  0.35, -0.65, 0.0;
+          -        SetDecimation(4);
+          -        session_options_.SetIntraOpNumThreads(4);
+          -        session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+          -        
+          -        if (access(policy_path_.c_str(), F_OK) != 0) {
+          -            std::cerr << "Model file not found: " << policy_path_ << std::endl;
+          -            throw std::runtime_error("Model file missing");
+          -            }
+          -
+          -        // 加载模型
+          -        session_ = Ort::Session(env_, policy_path_.c_str(), session_options_);
+          -        const auto& gains = s10_policy::gains;
+          -        kp_ = Vec4f(gains.kp).replicate(4, 1);
+          -        kd_ = Vec4f(gains.kd).replicate(4, 1);
+          -        
+          -        robot2policy_idx = generate_permutation(robot_order, policy_order);
+          -        policy2robot_idx = generate_permutation(policy_order, robot_order);
+          -        // for (int i = 0; i < action_dim; ++i){
+          -        //     std::cout << "robot2policy_idx[" << i << "]: " << robot2policy_idx[i] << std::endl;
+          -        //     std::cout << "policy2robot_idx[" << i << "]: " << policy2robot_idx[i] << std::endl;
+          -        // }
+          -
+          -        robot_action.kp = kp_;
+          -        robot_action.kd = kd_;
+          -        robot_action.tau_ff = VecXf::Zero(motor_num);
+          -        robot_action.goal_joint_pos = VecXf::Zero(motor_num);
+          -        robot_action.goal_joint_vel = VecXf::Zero(motor_num);
+          -
+          -
+          -        current_observation_.setZero(observation_dim);
+          -        last_action_eigen.setZero(action_dim);
+          -        tmp_action_eigen.setZero(action_dim);
+          -        current_action_eigen.setZero(action_dim);
+          -
+          -        memory_info = Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+          -    }
+          -
+          -    ~S10PolicyRunner() override = default;
+          +    ~S10PolicyRunner() override;
+           
+               std::vector<int> generate_permutation(
+                   const std::vector<std::string>& from, 
+                   const std::vector<std::string>& to, 
+          -        int default_index = 0) 
+          -    {
+          -        std::unordered_map<std::string, int> idx_map;
+          -        for (int i = 0; i < from.size(); ++i) {
+          -            idx_map[from[i]] = i;
+          -        }
+          +        int default_index = 0);
+           
+          -        std::vector<int> perm;
+          -        for (const auto& name : to) {
+          -            auto it = idx_map.find(name);
+          -            if (it != idx_map.end()) {
+          -                perm.push_back(it->second);
+          -            } else {
+          -                perm.push_back(default_index);  // 如果找不到，就填默认值
+          -            }
+          -        }
+          +    void DisplayPolicyInfo();
+           
+          -        return perm;
+          -    }
+          +    void OnEnter();
+           
+          -    void DisplayPolicyInfo(){}
+          +    VecXf Onnx_infer(VecXf current_observation);
+           
+          -    void OnEnter() {
+          -        run_cnt_ = 0;
+          -        cmd_vel_input_.setZero();
+          -        last_action_eigen.setZero(action_dim);
+          -        tmp_action_eigen.setZero(action_dim);
+          -        motor_p_eigen.setZero(12);
+          -        motor_v_eigen.setZero(motor_num);
+          -    }
+          +    RobotAction getRobotAction(const RobotBasicState &ro, const UserCommand &uc);
+           
+          -    VecXf Onnx_infer(VecXf current_observation){
+          -        
+          -        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+          -            memory_info,
+          -            current_observation.data(),
+          -            current_observation.size(),
+          -            input_observationShape.data(), 
+          -            input_observationShape.size()
+          -        );
+          +    void setDefaultJointPos(const VecXf& pos);
+           
+          -        std::vector<Ort::Value> inputs;
+          -        inputs.emplace_back(std::move(input_tensor));  // 避免拷贝构造
+          -        
+          -        auto outputs = session_.Run(
+          -            Ort::RunOptions{nullptr},
+          -            input_names_,
+          -            inputs.data(),
+          -            1,
+          -            output_names_,
+          -            1
+          -        );
+          -
+          -        float* action_data = outputs[0].GetTensorMutableData<float>();
+          -        Eigen::Map<Eigen::VectorXf> action_map(action_data, action_dim);
+          -        return VecXf(action_map);  // 返回一个Eigen向量的副本
+          -    }
+          -
+          -    RobotAction getRobotAction(const RobotBasicState &ro, const UserCommand &uc) {
+          -
+          -        Vec3f base_omgea = ro.base_omega * omega_scale_;
+          -        Vec3f projected_gravity = ro.base_rot_mat.inverse() * gravity_direction;
+          -        Vec3f command = Vec3f(uc.forward_vel_scale * 1.5, uc.side_vel_scale * 0.5, uc.turnning_vel_scale * 0.6);
+          -
+          -        for (int i = 0; i < action_dim; ++i){
+          -            joint_pos_rl(i) = ro.joint_pos(robot2policy_idx[i]);
+          -            joint_vel_rl(i) = ro.joint_vel(robot2policy_idx[i]) * dof_vel_scale_;
+          -        }
+          -        joint_pos_rl.segment(12, 4).setZero();
+          -
+          -        joint_pos_rl -= dof_default_eigen_policy;
+          -        current_observation_<<base_omgea, 
+          -                              projected_gravity, 
+          -                              command, 
+          -                              joint_pos_rl, 
+          -                              joint_vel_rl, 
+          -                              last_action_eigen;
+          -
+          -        current_action_eigen = Onnx_infer(current_observation_);
+          -        last_action_eigen = current_action_eigen;
+          -
+          -        if (run_cnt_ < 150){
+          -            float ratio = run_cnt_/ 150.0;
+          -            current_action_eigen *= ratio; 
+          -            robot_action.kp = kp_ * (0.2 + 0.8 * ratio);
+          -            robot_action.kd = kd_ * 1.5;
+          -        }
+          -        else{
+          -            robot_action.kp = kp_;
+          -            robot_action.kd = kd_;
+          -        }
+          -
+          -        
+          -        for (int i = 0; i < action_dim; ++i){
+          -            tmp_action_eigen(i) = current_action_eigen(policy2robot_idx[i]);
+          -            tmp_action_eigen(i) *= action_scale_robot[i];
+          -        }
+          -        tmp_action_eigen += dof_default_eigen_robot;
+          -        
+          -        for (int i = 0; i < 4; ++i){
+          -            robot_action.goal_joint_pos.segment(i*4, 3) = tmp_action_eigen.segment(i*4, 3);
+          -            robot_action.goal_joint_vel(i*4+3) = tmp_action_eigen(i*4+3);
+          -        }
+          -
+          -        
+          -        ++run_cnt_;
+          -        ++time_step;
+          -        return robot_action;
+          -    }
+          -
+          -    void setDefaultJointPos(const VecXf& pos){
+          -        dof_pos_default_.setZero(motor_num); 
+          -        for(int i=0;i<motor_num;++i) {
+          -            dof_pos_default_(i) = pos(i);
+          -        }
+          -    }
+          -
+          -    double getCurrentTime() {
+          -        clock_gettime(1, &system_time);
+          -        return system_time.tv_sec + system_time.tv_nsec / 1e9;
+          -    }
+          +    double getCurrentTime();
+           };
+          diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.cpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.cpp
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.cpp
+          @@ -0,0 +1,183 @@
+          +// Copyright (c) 2025 DeepRobotics. BSD-3-Clause, see repository LICENSE.
+          +#include "s10_policy_runner.hpp"
+          +
+          +S10PolicyRunner::S10PolicyRunner(const std::string &policy_name, const std::string &policy_path) :
+          +            PolicyRunnerBase(policy_name), policy_path_(policy_path),env_(ORT_LOGGING_LEVEL_WARNING, "S10PolicyRunner"),
+          +            session_options_{},
+          +            session_{nullptr},
+          +            memory_info(Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)) {
+          +
+          +        dof_default_eigen_policy.setZero(action_dim);
+          +        dof_default_eigen_robot.setZero(action_dim);
+          +        dof_default_eigen_policy << 0.05, -0.35,  0.65,
+          +                                    -0.05, -0.35,  0.65,
+          +                                    0.05,  0.35, -0.65,
+          +                                    -0.05,  0.35, -0.65,
+          +                                    0.0, 0.0, 0.0, 0.0;
+          +        dof_default_eigen_robot << 0.05, -0.35,  0.65, 0.0,
+          +                                   -0.05, -0.35,  0.65, 0.0,
+          +                                   0.05,  0.35, -0.65, 0.0,
+          +                                   -0.05,  0.35, -0.65, 0.0;
+          +        SetDecimation(4);
+          +        session_options_.SetIntraOpNumThreads(4);
+          +        session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
+          +
+          +        if (access(policy_path_.c_str(), F_OK) != 0) {
+          +            std::cerr << "Model file not found: " << policy_path_ << std::endl;
+          +            throw std::runtime_error("Model file missing");
+          +            }
+          +
+          +        // 加载模型
+          +        session_ = Ort::Session(env_, policy_path_.c_str(), session_options_);
+          +        const auto& gains = s10_policy::gains;
+          +        kp_ = Vec4f(gains.kp).replicate(4, 1);
+          +        kd_ = Vec4f(gains.kd).replicate(4, 1);
+          +
+          +        robot2policy_idx = generate_permutation(robot_order, policy_order);
+          +        policy2robot_idx = generate_permutation(policy_order, robot_order);
+          +        // for (int i = 0; i < action_dim; ++i){
+          +        //     std::cout << "robot2policy_idx[" << i << "]: " << robot2policy_idx[i] << std::endl;
+          +        //     std::cout << "policy2robot_idx[" << i << "]: " << policy2robot_idx[i] << std::endl;
+          +        // }
+          +
+          +        robot_action.kp = kp_;
+          +        robot_action.kd = kd_;
+          +        robot_action.tau_ff = VecXf::Zero(motor_num);
+          +        robot_action.goal_joint_pos = VecXf::Zero(motor_num);
+          +        robot_action.goal_joint_vel = VecXf::Zero(motor_num);
+          +
+          +
+          +        current_observation_.setZero(observation_dim);
+          +        last_action_eigen.setZero(action_dim);
+          +        tmp_action_eigen.setZero(action_dim);
+          +        current_action_eigen.setZero(action_dim);
+          +
+          +        memory_info = Ort::MemoryInfo::CreateCpu(OrtAllocatorType::OrtArenaAllocator, OrtMemType::OrtMemTypeDefault);
+          +    }
+          +
+          +S10PolicyRunner::~S10PolicyRunner() = default;
+          +
+          +std::vector<int> S10PolicyRunner::generate_permutation(
+          +        const std::vector<std::string>& from,
+          +        const std::vector<std::string>& to,
+          +        int default_index )
+          +    {
+          +        std::unordered_map<std::string, int> idx_map;
+          +        for (int i = 0; i < from.size(); ++i) {
+          +            idx_map[from[i]] = i;
+          +        }
+          +
+          +        std::vector<int> perm;
+          +        for (const auto& name : to) {
+          +            auto it = idx_map.find(name);
+          +            if (it != idx_map.end()) {
+          +                perm.push_back(it->second);
+          +            } else {
+          +                perm.push_back(default_index);  // 如果找不到，就填默认值
+          +            }
+          +        }
+          +
+          +        return perm;
+          +    }
+          +
+          +void S10PolicyRunner::DisplayPolicyInfo(){}
+          +
+          +void S10PolicyRunner::OnEnter() {
+          +        run_cnt_ = 0;
+          +        cmd_vel_input_.setZero();
+          +        last_action_eigen.setZero(action_dim);
+          +        tmp_action_eigen.setZero(action_dim);
+          +        motor_p_eigen.setZero(12);
+          +        motor_v_eigen.setZero(motor_num);
+          +    }
+          +
+          +VecXf S10PolicyRunner::Onnx_infer(VecXf current_observation){
+          +
+          +        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+          +            memory_info,
+          +            current_observation.data(),
+          +            current_observation.size(),
+          +            input_observationShape.data(),
+          +            input_observationShape.size()
+          +        );
+          +
+          +        std::vector<Ort::Value> inputs;
+          +        inputs.emplace_back(std::move(input_tensor));  // 避免拷贝构造
+          +
+          +        auto outputs = session_.Run(
+          +            Ort::RunOptions{nullptr},
+          +            input_names_,
+          +            inputs.data(),
+          +            1,
+          +            output_names_,
+          +            1
+          +        );
+          +
+          +        float* action_data = outputs[0].GetTensorMutableData<float>();
+          +        Eigen::Map<Eigen::VectorXf> action_map(action_data, action_dim);
+          +        return VecXf(action_map);  // 返回一个Eigen向量的副本
+          +    }
+          +
+          +RobotAction S10PolicyRunner::getRobotAction(const RobotBasicState &ro, const UserCommand &uc) {
+          +
+          +        Vec3f base_omgea = ro.base_omega * omega_scale_;
+          +        Vec3f projected_gravity = ro.base_rot_mat.inverse() * gravity_direction;
+          +        Vec3f command = Vec3f(uc.forward_vel_scale * 1.5, uc.side_vel_scale * 0.5, uc.turnning_vel_scale * 0.6);
+          +
+          +        for (int i = 0; i < action_dim; ++i){
+          +            joint_pos_rl(i) = ro.joint_pos(robot2policy_idx[i]);
+          +            joint_vel_rl(i) = ro.joint_vel(robot2policy_idx[i]) * dof_vel_scale_;
+          +        }
+          +        joint_pos_rl.segment(12, 4).setZero();
+          +
+          +        joint_pos_rl -= dof_default_eigen_policy;
+          +        current_observation_<<base_omgea,
+          +                              projected_gravity,
+          +                              command,
+          +                              joint_pos_rl,
+          +                              joint_vel_rl,
+          +                              last_action_eigen;
+          +
+          +        current_action_eigen = Onnx_infer(current_observation_);
+          +        last_action_eigen = current_action_eigen;
+          +
+          +        if (run_cnt_ < 150){
+          +            float ratio = run_cnt_/ 150.0;
+          +            current_action_eigen *= ratio;
+          +            robot_action.kp = kp_ * (0.2 + 0.8 * ratio);
+          +            robot_action.kd = kd_ * 1.5;
+          +        }
+          +        else{
+          +            robot_action.kp = kp_;
+          +            robot_action.kd = kd_;
+          +        }
+          +
+          +
+          +        for (int i = 0; i < action_dim; ++i){
+          +            tmp_action_eigen(i) = current_action_eigen(policy2robot_idx[i]);
+          +            tmp_action_eigen(i) *= action_scale_robot[i];
+          +        }
+          +        tmp_action_eigen += dof_default_eigen_robot;
+          +
+          +        for (int i = 0; i < 4; ++i){
+          +            robot_action.goal_joint_pos.segment(i*4, 3) = tmp_action_eigen.segment(i*4, 3);
+          +            robot_action.goal_joint_vel(i*4+3) = tmp_action_eigen(i*4+3);
+          +        }
+          +
+          +
+          +        ++run_cnt_;
+          +        ++time_step;
+          +        return robot_action;
+          +    }
+          +
+          +void S10PolicyRunner::setDefaultJointPos(const VecXf& pos){
+          +        dof_pos_default_.setZero(motor_num);
+          +        for(int i=0;i<motor_num;++i) {
+          +            dof_pos_default_(i) = pos(i);
+          +        }
+          +    }
+          +
+          +double S10PolicyRunner::getCurrentTime() {
+          +        clock_gettime(1, &system_time);
+          +        return system_time.tv_sec + system_time.tv_nsec / 1e9;
+          +    }
+          diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
+          --- a/src/S10_sdk_deploy/CMakeLists.txt
+          +++ b/src/S10_sdk_deploy/CMakeLists.txt
+          @@ -59,7 +59,7 @@
+           
+           file(GLOB_RECURSE STATE_MACHINE_SRC "state_machine/*.c*")
+           
+          -add_executable(rl_deploy main.cpp run_policy/s10_policy_gains.cpp ${STATE_MACHINE_SRC})
+          +add_executable(rl_deploy main.cpp run_policy/s10_policy_gains.cpp run_policy/s10_policy_runner.cpp ${STATE_MACHINE_SRC})
+           
+           add_library(onnxruntime SHARED IMPORTED)
+           set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${THIRD_PARTY}/onnxruntime//${BUILD_PLATFORM}/lib/libonnxruntime.so")
+          S10_PAYLOAD_e23de6f5bab6
+          cat > /tmp/s10-tools/darwin_clock_compat.hpp <<'S10_PAYLOAD_b2d8821ca4db'
+          #pragma once
+          #ifdef __APPLE__
+          #include <time.h>
+          inline int clock_gettime(int id, timespec* ts) {
+          return id == 1 ? ::clock_gettime(CLOCK_MONOTONIC, ts) : -1;
+          }
+          #endif
+          S10_PAYLOAD_b2d8821ca4db
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -1652,7 +2070,7 @@ jobs:
           mkdir -p /tmp/s10-profile
           cd /tmp/s10-profile
           git -C "$GITHUB_WORKSPACE/sdk" archive aebe93a7db39ecfec01af40ba269b8456b733d94 src/drdds src/S10_sdk_deploy | tar -xf -
-          git apply --whitespace=error-all /tmp/s10-tools/s10-incremental.patch /tmp/s10-tools/drdds-batch.patch /tmp/s10-tools/gamepad-out-of-line.patch
+          PYTHONPATH=/tmp/s10-tools python3 -c 'from pathlib import Path; from s10_fixture import PATCHES, apply_in_copy; apply_in_copy(Path.cwd(), PATCHES)'
           set +u
           source /opt/ros/humble/setup.bash
           set -u
