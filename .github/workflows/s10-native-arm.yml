@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-tools
-          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_028c2c17f5f0'
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_SHUTDOWN_028c2c17f5f0eec9'
           """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
           
           No robot process, ROS node or model execution. Works on the pinned Git tree only.
@@ -376,8 +376,8 @@ jobs:
                   main(parser.parse_args())
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
-          S10_PAYLOAD_028c2c17f5f0
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_07da4357fdee'
+          S10_SHUTDOWN_028c2c17f5f0eec9
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_SHUTDOWN_10b78d7dcf61ba1b'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -394,7 +394,7 @@ jobs:
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
                      HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
                      HERE / "serialized-dds.patch", HERE / "json-forward.patch",
-                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch", HERE / "ros-implementation-boundary.patch", HERE / "sdk-unity.patch"]
+                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch", HERE / "ros-implementation-boundary.patch", HERE / "sdk-unity.patch", HERE / "serialized-shutdown.patch"]
           
           
           def digest(path):
@@ -434,8 +434,8 @@ jobs:
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
           
-          S10_PAYLOAD_07da4357fdee
-          cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
+          S10_SHUTDOWN_10b78d7dcf61ba1b
+          cat > /tmp/s10-tools/s10-incremental.patch <<'S10_SHUTDOWN_82a2ff8ba81662d1'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
           +++ b/src/S10_sdk_deploy/CMakeLists.txt
@@ -505,8 +505,8 @@ jobs:
           +};
           +
           +}  // namespace s10_policy
-          S10_PAYLOAD_82a2ff8ba816
-          cat > /tmp/s10-tools/drdds-batch.patch <<'S10_PAYLOAD_bd39c50c2e46'
+          S10_SHUTDOWN_82a2ff8ba81662d1
+          cat > /tmp/s10-tools/drdds-batch.patch <<'S10_SHUTDOWN_bd39c50c2e46d368'
           diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
           --- a/src/drdds/CMakeLists.txt
           +++ b/src/drdds/CMakeLists.txt
@@ -597,8 +597,8 @@ jobs:
           +    endif()
           +  endforeach()
           +endfunction()
-          S10_PAYLOAD_bd39c50c2e46
-          cat > /tmp/s10-tools/gamepad-out-of-line.patch <<'S10_PAYLOAD_817726cc0d8b'
+          S10_SHUTDOWN_bd39c50c2e46d368
+          cat > /tmp/s10-tools/gamepad-out-of-line.patch <<'S10_SHUTDOWN_817726cc0d8b7246'
           diff --git a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp b/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
           --- a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
           +++ b/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
@@ -1465,8 +1465,8 @@ jobs:
            
            set(GAMEPAD_SDK_PATH "${THIRD_PARTY}/gamepad")
            include_directories(${GAMEPAD_SDK_PATH}/include)
-          S10_PAYLOAD_817726cc0d8b
-          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_e0dcf448b207'
+          S10_SHUTDOWN_817726cc0d8b7246
+          cat > /tmp/s10-tools/verify_policy.py <<'S10_SHUTDOWN_e0dcf448b2073847'
           """Run the upstream S10 policy against synthetic input, without ROS or hardware."""
           import argparse
           import hashlib
@@ -1644,8 +1644,8 @@ jobs:
               parser.add_argument("--eigen", type=Path)
               parser.add_argument("--ort-headers", type=Path)
               run(parser.parse_args())
-          S10_PAYLOAD_e0dcf448b207
-          cat > /tmp/s10-tools/policy_probe.cpp <<'S10_PAYLOAD_2477b5a850be'
+          S10_SHUTDOWN_e0dcf448b2073847
+          cat > /tmp/s10-tools/policy_probe.cpp <<'S10_SHUTDOWN_2477b5a850beb282'
           // Offline policy regression. No ROS nodes, hardware interfaces, state machine or network.
           #include <cmath>
           #include <fstream>
@@ -1693,8 +1693,8 @@ jobs:
               std::cout << OrtGetApiBase()->GetVersionString() << "\n";
           }
           
-          S10_PAYLOAD_2477b5a850be
-          cat > /tmp/s10-tools/policy-out-of-line.patch <<'S10_PAYLOAD_e23de6f5bab6'
+          S10_SHUTDOWN_2477b5a850beb282
+          cat > /tmp/s10-tools/policy-out-of-line.patch <<'S10_SHUTDOWN_e23de6f5bab67564'
           diff --git a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
           --- a/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
           +++ b/src/S10_sdk_deploy/run_policy/s10_policy_runner.hpp
@@ -2092,8 +2092,8 @@ jobs:
            
            add_library(onnxruntime SHARED IMPORTED)
            set_target_properties(onnxruntime PROPERTIES IMPORTED_LOCATION "${THIRD_PARTY}/onnxruntime//${BUILD_PLATFORM}/lib/libonnxruntime.so")
-          S10_PAYLOAD_e23de6f5bab6
-          cat > /tmp/s10-tools/darwin_clock_compat.hpp <<'S10_PAYLOAD_b2d8821ca4db'
+          S10_SHUTDOWN_e23de6f5bab67564
+          cat > /tmp/s10-tools/darwin_clock_compat.hpp <<'S10_SHUTDOWN_b2d8821ca4db0167'
           #pragma once
           #ifdef __APPLE__
           #include <time.h>
@@ -2101,8 +2101,8 @@ jobs:
           return id == 1 ? ::clock_gettime(CLOCK_MONOTONIC, ts) : -1;
           }
           #endif
-          S10_PAYLOAD_b2d8821ca4db
-          cat > /tmp/s10-tools/serialized-dds.patch <<'S10_PAYLOAD_0536519409b1'
+          S10_SHUTDOWN_b2d8821ca4db0167
+          cat > /tmp/s10-tools/serialized-dds.patch <<'S10_SHUTDOWN_0536519409b156c9'
           diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
           --- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
           +++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
@@ -2316,8 +2316,8 @@ jobs:
           +#endif
           +
           +}  // namespace s10_dds
-          S10_PAYLOAD_0536519409b1
-          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_7087381d1d7d'
+          S10_SHUTDOWN_0536519409b156c9
+          cat > /tmp/s10-tools/verify_ros.py <<'S10_SHUTDOWN_3a8ce875273508c6'
           """Build original and adapted interfaces, then exercise six localhost DDS topics.
           
           Run only in the isolated cloud Humble fixture. The upstream constructors publish
@@ -2397,11 +2397,11 @@ jobs:
                       data = (args.out / (label + ".bin")).read_bytes()
                       if not data:
                           raise RuntimeError("Empty loopback trace")
-                      if "S10_LOCALHOST_LOOPBACK_OK" not in log.read_text():
+                      if "S10_LOCALHOST_LOOPBACK_OK" not in log.read_text() or "S10_PUBLISH_AFTER_SHUTDOWN_OK 8" not in log.read_text():
                           raise RuntimeError("Loopback did not complete")
                       traces[label] = data
                       builds[label] = {"trace_bytes": len(data), "trace_sha256": hashlib.sha256(data).hexdigest(),
-                                       "mode": "serialized" if enabled else "typed"}
+                                       "mode": "serialized" if enabled else "typed", "post_shutdown_publishes": 8}
               if len(set(traces.values())) != 1:
                   raise RuntimeError("Original, default adapter and serialized adapter traces differ")
               result = {
@@ -2412,7 +2412,7 @@ jobs:
                   "publisher_and_feedback_qos": "KeepLast(10), Reliable, Volatile, checked on actual endpoints",
                   "checks": ["DDS discovery", "joint feedback and conversion", "IMU and timestamp",
                              "battery callback", "steer axes", "G20/G12 key mapping", "wheel kp=0",
-                             "command kd/control word", "Stop clears axes", "exact decoded trace equivalence"],
+                             "command kd/control word", "Stop clears axes", "exact decoded trace equivalence", "8 publishes after invalid context do not throw"],
                   "variants": builds,
                   "sha256": {p.name: digest(p) for p in [*PATCHES, here / "ros_loopback.cpp", Path(__file__)]},
                   "limitations": "Serialized mode does not support intra-process endpoints or loaned messages. This is not a latency or real-time control qualification.",
@@ -2427,8 +2427,8 @@ jobs:
               parser.add_argument("candidate", type=lambda x: Path(x).resolve())
               parser.add_argument("out", type=lambda x: Path(x).resolve())
               run(parser.parse_args())
-          S10_PAYLOAD_7087381d1d7d
-          cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_PAYLOAD_81d024070c76'
+          S10_SHUTDOWN_3a8ce875273508c6
+          cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_SHUTDOWN_3287bf73540eaa5b'
           // Synthetic localhost-only DDS regression. Never starts a state machine or robot.
           #include "rclcpp/rclcpp.hpp"
           #include "common_types.h"
@@ -2617,13 +2617,19 @@ jobs:
                           "Stop did not clear axes");
                   append(out, command->forward_vel_scale); append(out, command->side_vel_scale); append(out, command->turnning_vel_scale);
                   executor.remove_node(peer); executor.remove_node(robot.get_node());
+                  rclcpp::shutdown();
+                  // Context is deterministically invalid, matching the SIGINT race seen
+                  // in the actual production process. Keep original/typed/serialized behavior equal.
+                  for (int after = 0; after < 8; ++after) {
+                      robot.SetJointCommand(MatXf::Zero(16, 5));
+                  }
+                  std::cout << "S10_PUBLISH_AFTER_SHUTDOWN_OK 8" << std::endl;
               }
-              rclcpp::shutdown();
               std::cout << "S10_LOCALHOST_LOOPBACK_OK" << std::endl;
               return 0;
           }
-          S10_PAYLOAD_81d024070c76
-          cat > /tmp/s10-tools/json-forward.patch <<'S10_PAYLOAD_a3850cbc6cbe'
+          S10_SHUTDOWN_3287bf73540eaa5b
+          cat > /tmp/s10-tools/json-forward.patch <<'S10_SHUTDOWN_a3850cbc6cbebdfb'
           diff --git a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp b/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
           --- a/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
           +++ b/src/S10_sdk_deploy/interface/user_command/gamepad_interface.hpp
@@ -2854,8 +2860,8 @@ jobs:
           +LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
           +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
           +SOFTWARE.
-          S10_PAYLOAD_a3850cbc6cbe
-          cat > /tmp/s10-tools/unused-json-include.patch <<'S10_PAYLOAD_496532573174'
+          S10_SHUTDOWN_a3850cbc6cbebdfb
+          cat > /tmp/s10-tools/unused-json-include.patch <<'S10_SHUTDOWN_496532573174ddec'
           diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
           --- a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
           +++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
@@ -2868,8 +2874,8 @@ jobs:
            #include "basic_function.hpp"
            
            namespace qw {
-          S10_PAYLOAD_496532573174
-          cat > /tmp/s10-tools/build-pipeline.patch <<'S10_PAYLOAD_426272526b05'
+          S10_SHUTDOWN_496532573174ddec
+          cat > /tmp/s10-tools/build-pipeline.patch <<'S10_SHUTDOWN_426272526b0507d9'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
           +++ b/src/S10_sdk_deploy/CMakeLists.txt
@@ -3026,8 +3032,8 @@ jobs:
           +install(TARGETS s10_build_core EXPORT s10_core_targets ARCHIVE DESTINATION lib)
           +install(EXPORT s10_core_targets FILE s10_core-targets.cmake NAMESPACE drdds::
           +  DESTINATION share/${PROJECT_NAME}/cmake)
-          S10_PAYLOAD_426272526b05
-          cat > /tmp/s10-tools/cold-factory-bridge.patch <<'S10_PAYLOAD_dbff70bb6bce'
+          S10_SHUTDOWN_426272526b0507d9
+          cat > /tmp/s10-tools/cold-factory-bridge.patch <<'S10_SHUTDOWN_dbff70bb6bce0cad'
           diff --git a/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
           --- a/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
           +++ b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
@@ -3121,8 +3127,8 @@ jobs:
              "${S10_ROOT}/run_policy/s10_policy_gains.cpp"
              "${S10_ROOT}/run_policy/s10_policy_runner.cpp"
              ${S10_STATE_SOURCES} ${S10_COMMAND_SOURCES} ${S10_GAMEPAD_SOURCES}
-          S10_PAYLOAD_dbff70bb6bce
-          cat > /tmp/s10-tools/core-priority.patch <<'S10_PAYLOAD_4a9b2fa4302c'
+          S10_SHUTDOWN_dbff70bb6bce0cad
+          cat > /tmp/s10-tools/core-priority.patch <<'S10_SHUTDOWN_4a9b2fa4302ce1f3'
           diff --git a/src/drdds/CMakeLists.txt b/src/drdds/CMakeLists.txt
           --- a/src/drdds/CMakeLists.txt
           +++ b/src/drdds/CMakeLists.txt
@@ -3152,8 +3158,8 @@ jobs:
            ament_export_dependencies(rosidl_default_runtime)
            if(S10_PIPELINE_BUILD)
              ament_package(CONFIG_EXTRAS "cmake/s10_core-config.cmake")
-          S10_PAYLOAD_4a9b2fa4302c
-          cat > /tmp/s10-tools/ros-implementation-boundary.patch <<'S10_PAYLOAD_1602b7a082dd'
+          S10_SHUTDOWN_4a9b2fa4302ce1f3
+          cat > /tmp/s10-tools/ros-implementation-boundary.patch <<'S10_SHUTDOWN_1602b7a082dd7c66'
           --- a/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
           +++ b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
           @@ -1,103 +1,103 @@
@@ -3605,8 +3611,8 @@ jobs:
           +    s10_ros::shutdown();
                return 0;
            }
-          S10_PAYLOAD_1602b7a082dd
-          cat > /tmp/s10-tools/sdk-unity.patch <<'S10_PAYLOAD_1c0df2bb0973'
+          S10_SHUTDOWN_1602b7a082dd7c66
+          cat > /tmp/s10-tools/sdk-unity.patch <<'S10_SHUTDOWN_1c0df2bb097337f5'
           --- a/src/drdds/cmake/s10_core.cmake
           +++ b/src/drdds/cmake/s10_core.cmake
           @@ -40,3 +40,24 @@
@@ -3648,8 +3654,8 @@ jobs:
            
            option(S10_SERIALIZED_DDS "Use serialized ROS endpoints for the SDK's inter-process DDS" OFF)
            if(S10_SERIALIZED_DDS)
-          S10_PAYLOAD_1c0df2bb0973
-          cat > /tmp/s10-tools/verify_built_policy.py <<'S10_PAYLOAD_b93dc16cdd4a'
+          S10_SHUTDOWN_1c0df2bb097337f5
+          cat > /tmp/s10-tools/verify_built_policy.py <<'S10_SHUTDOWN_b93dc16cdd4afe78'
           """Exercise actual, unmodified SDK archive policy/gains objects on synthetic input.
           
           The control Unity member stays out of this standalone link. No ROS node, FSM,
@@ -3821,8 +3827,8 @@ jobs:
               p.add_argument('workspace',type=Path)
               p.add_argument('out',type=Path)
               run(p.parse_args())
-          S10_PAYLOAD_b93dc16cdd4a
-          cat > /tmp/s10-tools/process_contract.py <<'S10_REPLAY_67de11e43d27ec23'
+          S10_SHUTDOWN_b93dc16cdd4afe78
+          cat > /tmp/s10-tools/process_contract.py <<'S10_SHUTDOWN_67de11e43d27ec23'
           """Pure synthetic replay fixtures/checkers, NOT a running ROS/FSM validation.
           
           BSD-3-Clause; SDK joint offsets/directions follow the pinned S10 constructor.
@@ -3897,8 +3903,8 @@ jobs:
                       or env.get('ROS_DISCOVERY_SERVER') or env.get('FASTRTPS_DEFAULT_PROFILES_FILE')
                       or env.get('FASTDDS_DEFAULT_PROFILES_FILE') or env.get('CYCLONEDDS_URI')):
                   raise ValueError('Only isolated localhost Fast-RTPS domains 230..232 may run the fixture')
-          S10_REPLAY_67de11e43d27ec23
-          cat > /tmp/s10-tools/process_replay.py <<'S10_REPLAY_6821fc3714b6047c'
+          S10_SHUTDOWN_67de11e43d27ec23
+          cat > /tmp/s10-tools/process_replay.py <<'S10_SHUTDOWN_6821fc3714b6047c'
           """Isolated software-only replay of the actual S10 executable; NOT robot validation.
           
           The ROS entry point is restricted to this owned Linux ARM CI container. Local
@@ -4191,8 +4197,8 @@ jobs:
               parser.add_argument('--domain', type=int, required=True)
               parser.add_argument('--edited', action='store_true')
               run(parser.parse_args())
-          S10_REPLAY_6821fc3714b6047c
-          cat > /tmp/s10-tools/test_process_contract.py <<'S10_REPLAY_b44482063f8af09c'
+          S10_SHUTDOWN_6821fc3714b6047c
+          cat > /tmp/s10-tools/test_process_contract.py <<'S10_SHUTDOWN_b44482063f8af09c'
           import math
           import unittest
           import process_contract as c
@@ -4270,8 +4276,8 @@ jobs:
           
           if __name__=='__main__':
               unittest.main()
-          S10_REPLAY_b44482063f8af09c
-          cat > /tmp/s10-tools/test_replay_driver.py <<'S10_REPLAY_778928b0796aa0f4'
+          S10_SHUTDOWN_b44482063f8af09c
+          cat > /tmp/s10-tools/test_replay_driver.py <<'S10_SHUTDOWN_778928b0796aa0f4'
           import os
           from pathlib import Path
           import signal
@@ -4414,7 +4420,154 @@ jobs:
           
           if __name__ == '__main__':
               unittest.main()
-          S10_REPLAY_778928b0796aa0f4
+          S10_SHUTDOWN_778928b0796aa0f4
+          cat > /tmp/s10-tools/serialized-shutdown.patch <<'S10_SHUTDOWN_0946eac05c45219b'
+          --- a/src/S10_sdk_deploy/interface/network/s10_dds_transport.cpp
+          +++ b/src/S10_sdk_deploy/interface/network/s10_dds_transport.cpp
+          @@ -1,5 +1,8 @@
+           // Optional SDK transport adapter. BSD-3-Clause; see repository LICENSE.
+           #include "rclcpp/rclcpp.hpp"
+          +#include "rcl/publisher.h"
+          +#include "rcl/context.h"
+          +#include "rcl/error_handling.h"
+           #include "s10_dds_transport.hpp"
+           #include "s10_ros_runtime.hpp"
+           
+          @@ -62,7 +65,24 @@
+           void PublisherEndpoint::publish_message(const void* message) const {
+               rclcpp::SerializedMessage wire;
+               impl_->codec.serialize_message(message, &wire);
+          -    impl_->publisher->publish(wire);
+          +    // Match the ordinary typed publisher's shutdown-race behavior. A generic
+          +    // publisher otherwise throws if the context is invalidated after the loop
+          +    // checked ok(). Do not suppress a live-context or unrelated publish error.
+          +    auto publisher = impl_->publisher->get_publisher_handle();
+          +    auto status = rcl_publish_serialized_message(
+          +        publisher.get(), &wire.get_rcl_serialized_message(), nullptr);
+          +    if (status == RCL_RET_PUBLISHER_INVALID) {
+          +        rcl_reset_error();
+          +        if (rcl_publisher_is_valid_except_context(publisher.get())) {
+          +            auto context = rcl_publisher_get_context(publisher.get());
+          +            if (context != nullptr && !rcl_context_is_valid(context)) {
+          +                return;
+          +            }
+          +        }
+          +    }
+          +    if (status != RCL_RET_OK) {
+          +        rclcpp::exceptions::throw_from_rcl_error(status, "failed to publish serialized message");
+          +    }
+           }
+           std::size_t PublisherEndpoint::get_subscription_count() const {
+               return impl_->publisher->get_subscription_count();
+          S10_SHUTDOWN_0946eac05c45219b
+          cat > /tmp/s10-tools/check_shutdown_body.py <<'S10_SHUTDOWN_46327f5cbb3c8115'
+          """Compile the actual production publish body against a bounded status fixture.
+          
+          Eight deterministic C API/error-state cases, not a substitute for real ROS or
+          the unchanged production executable. The source body is extracted verbatim.
+          """
+          import argparse
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+          
+          
+          def extract_body(text):
+              start = text.index('void PublisherEndpoint::publish_message(const void* message) const {')
+              end = text.index('\nstd::size_t PublisherEndpoint::get_subscription_count()', start)
+              return text[start:end]
+          
+          
+          STUB = r'''
+          #include <cstddef>
+          #include <memory>
+          #include <stdexcept>
+          #include <iostream>
+          constexpr int RCL_RET_OK=0, RCL_RET_PUBLISHER_INVALID=300, OTHER_ERROR=999;
+          int result=0, resets=0, publishes=0, serializes=0;
+          bool except_context=true, context_valid=true, context_exists=true, bad_serialization=false;
+          struct rcl_context_t {};
+          struct rcl_publisher_t {};
+          rcl_context_t context;
+          bool rcl_publisher_is_valid_except_context(const rcl_publisher_t*) { return except_context; }
+          rcl_context_t* rcl_publisher_get_context(const rcl_publisher_t*) { return context_exists?&context:nullptr; }
+          bool rcl_context_is_valid(const rcl_context_t*) { return context_valid; }
+          void rcl_reset_error() { ++resets; }
+          int rcl_publish_serialized_message(const rcl_publisher_t*, const int*, void*) { ++publishes;return result; }
+          namespace rclcpp {
+          struct SerializedMessage { int wire=0; int& get_rcl_serialized_message() { return wire; } };
+          namespace exceptions {
+          void throw_from_rcl_error(int code, const char*) { throw code; }
+          }
+          }
+          struct Codec {
+          void serialize_message(const void*,rclcpp::SerializedMessage*) {
+           ++serializes;if(bad_serialization) throw 777;
+          }
+          };
+          struct Publisher {
+          std::shared_ptr<rcl_publisher_t> handle=std::make_shared<rcl_publisher_t>();
+          auto get_publisher_handle() { return handle; }
+          void publish(const rclcpp::SerializedMessage&) { ++publishes;if(result) throw result; }
+          };
+          struct PublisherEndpoint {
+           struct Impl {Codec codec;std::shared_ptr<Publisher> publisher=std::make_shared<Publisher>();};
+           std::shared_ptr<Impl> impl_=std::make_shared<Impl>();
+           void publish_message(const void* message) const;
+          };
+          '''
+          
+          CASES = r'''
+          int main() {
+           PublisherEndpoint endpoint; int total=0;
+           auto check=[&](int status,bool valid,bool exists,bool ctx,bool bad,int expected) {
+            result=status;except_context=valid;context_exists=exists;context_valid=ctx;
+            bad_serialization=bad;resets=publishes=serializes=0;int got=0;
+            try {endpoint.publish_message(nullptr);}catch(int code){got=code;}
+            if(got!=expected || serializes!=1 || publishes!=(bad?0:1) ||
+               resets!=(!bad && status==RCL_RET_PUBLISHER_INVALID?1:0)) {
+             std::cerr<<"case "<<total<<" got "<<got<<" expected "<<expected<<" resets "<<resets<<"\n";return false;
+            }
+            ++total;return true;
+           };
+           if(!check(0,true,true,true,false,0))return 1;
+           if(!check(300,true,true,false,false,0))return 2;
+           if(!check(300,true,true,true,false,300))return 3;
+           if(!check(300,false,true,false,false,300))return 4;
+           if(!check(300,true,false,false,false,300))return 5;
+           if(!check(999,true,true,false,false,999))return 6;
+           if(!check(0,true,true,true,true,777))return 7;
+           if(!check(0,true,true,false,false,0))return 8;
+           std::cout<<"S10_SHUTDOWN_BODY_CASES "<<total<<"\n";
+          }
+          '''
+          
+          
+          def main(source, out):
+              out.mkdir(parents=True, exist_ok=False)
+              body = extract_body(source.read_text())
+              code = out/'body.cpp'
+              code.write_text(STUB+'\n'+body+'\n'+CASES)
+              compile_command = ['c++','-std=c++17','-O3',str(code),'-o',str(out/'body')]
+              with (out/'compile.log').open('w') as log:
+                  subprocess.run(compile_command,stdout=log,stderr=subprocess.STDOUT,check=True,timeout=60)
+              result = subprocess.run([str(out/'body')],capture_output=True,text=True,timeout=10)
+              (out/'cases.log').write_text(result.stdout+result.stderr)
+              result.check_returncode()
+              assert result.stdout.strip()=='S10_SHUTDOWN_BODY_CASES 8'
+              report = {'scope':__doc__,'cases_passed':8,'body_sha256':hashlib.sha256(body.encode()).hexdigest(),
+                        'source_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),
+                        'compile_command':compile_command}
+              (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps(report,indent=2))
+          
+          
+          if __name__=='__main__':
+              parser=argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('source',type=Path);parser.add_argument('out',type=Path)
+              args=parser.parse_args();main(args.source.resolve(),args.out.resolve())
+          S10_SHUTDOWN_46327f5cbb3c8115
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -4444,6 +4597,11 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON -DS10_UNITY_CORE=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Check actual publish body shutdown and non-shutdown errors
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          python3 -B /tmp/s10-tools/check_shutdown_body.py /tmp/s10-profile/src/S10_sdk_deploy/interface/network/s10_dds_transport.cpp /tmp/s10-shutdown-results
       - name: Check main no longer parses rclcpp
         if: ${{ !inputs.run_builds }}
         run: |
@@ -4553,8 +4711,8 @@ jobs:
           python3 - <<'PYREPORT'
           from pathlib import Path
           import base64
-          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results'), Path('/tmp/s10-built-results'), Path('/tmp/s10-process-results')):
-              prefix = 'ros/' if root.name == 's10-ros-results' else ('built/' if root.name == 's10-built-results' else ('process/' if root.name == 's10-process-results' else ''))
+          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results'), Path('/tmp/s10-built-results'), Path('/tmp/s10-process-results'), Path('/tmp/s10-shutdown-results')):
+              prefix = 'ros/' if root.name == 's10-ros-results' else ('built/' if root.name == 's10-built-results' else ('process/' if root.name == 's10-process-results' else ('shutdown/' if root.name == 's10-shutdown-results' else '')))
               for p in sorted(root.rglob('*')):
                   if p.is_file() and p.suffix in ('.log', '.json', '.diff', '.bin'):
                       name = prefix + str(p.relative_to(root)) + ('.b64' if p.suffix == '.bin' else '')
