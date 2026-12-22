@@ -1,11 +1,11 @@
-name: S10 native ARM build comparison
+name: S10 native ARM stage diagnostics (not acceptance)
 on:
   workflow_dispatch:
     inputs:
       run_builds:
-        description: Repeat paired builds and policy regression
+        description: Compatibility input; this workflow performs diagnostics only
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
 jobs:
@@ -3583,19 +3583,271 @@ jobs:
                return 0;
            }
           S10_PAYLOAD_1602b7a082dd
-      - name: Compare clean and equivalent gain edits
-        if: ${{ inputs.run_builds }}
-        run: |
-          source /opt/ros/humble/setup.bash
-          python3 -B /tmp/s10-tools/benchmark_colcon.py "$GITHUB_WORKSPACE/sdk" /tmp/s10-results --jobs 2 --rounds 3
-      - name: Validate original ONNX policy and gain edits
-        if: ${{ inputs.run_builds }}
+      - name: Prepare transparent stage launchers
         run: |
           set -euo pipefail
-          mkdir -p /tmp/s10-policy-results
-          python3 -B /tmp/s10-tools/verify_policy.py "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy/third_party/onnxruntime/arm/lib/libonnxruntime.so" | tee /tmp/s10-policy-results/policy.json
-      - name: Build candidate for isolated ROS regression
-        if: ${{ !inputs.run_builds }}
+          cat > /tmp/s10-tools/profile_process.py <<'S10_PAYLOAD_b62f79b91b8a'
+          """Measure owned build subprocesses without changing their command arguments.
+          
+          Diagnostic only: launcher overhead is included by the outer build measurement.
+          Never use these wall times for the bounty acceptance comparison.
+          """
+          import argparse
+          import json
+          import os
+          from pathlib import Path
+          import resource
+          import subprocess
+          import sys
+          import time
+          import uuid
+          
+          KINDS = ("compile", "link", "custom", "configure", "build-total")
+          
+          
+          def ancestors():
+              chain = [os.getppid()]
+              while chain[-1] > 1:
+                  try:
+                      fields = Path(f"/proc/{chain[-1]}/stat").read_text().rsplit(")", 1)[1].split()
+                      parent = int(fields[1])
+                  except (OSError, ValueError, IndexError):
+                      break
+                  if parent <= 0 or parent in chain:
+                      break
+                  chain.append(parent)
+              return chain
+          
+          
+          def run(kind, out, argv):
+              if kind not in KINDS or not argv:
+                  raise ValueError("A known stage and a nonempty command are required")
+              out = Path(out)
+              out.mkdir(parents=True, exist_ok=True)
+              row = {"kind": kind, "pid": os.getpid(), "ancestors": ancestors(),
+                     "argv": list(argv), "cwd": os.getcwd(),
+                     "scope": "Diagnostic process subtree, not acceptance timing"}
+              before = resource.getrusage(resource.RUSAGE_CHILDREN)
+              row["start_ns"] = time.monotonic_ns()
+              try:
+                  code = subprocess.run(argv).returncode
+              except OSError as error:
+                  print(str(error), file=sys.stderr)
+                  row["launch_error"] = str(error)
+                  code = 127
+              row["end_ns"] = time.monotonic_ns()
+              after = resource.getrusage(resource.RUSAGE_CHILDREN)
+              row.update(exit_code=code if code >= 0 else 128 - code,
+                         child_user_s=after.ru_utime - before.ru_utime,
+                         child_system_s=after.ru_stime - before.ru_stime,
+                         wall_s=(row["end_ns"] - row["start_ns"]) / 1e9)
+              name = out / f"{row['pid']}-{uuid.uuid4().hex}.json"
+              temporary = name.with_suffix(".tmp")
+              temporary.write_text(json.dumps(row, indent=2) + "\n")
+              temporary.replace(name)
+              return row["exit_code"]
+          
+          
+          def main(argv=None):
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("--out", type=Path, required=True)
+              parser.add_argument("--kind", choices=KINDS, required=True)
+              parser.add_argument("command", nargs=argparse.REMAINDER)
+              args = parser.parse_args(argv)
+              command = args.command[1:] if args.command[:1] == ["--"] else args.command
+              return run(args.kind, args.out, command)
+          
+          
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          S10_PAYLOAD_b62f79b91b8a
+          cat > /tmp/s10-tools/cmake_stage_wrapper.py <<'S10_PAYLOAD_aa78b2868134'
+          #!/usr/bin/python3
+          """Time CMake configuration only; execute every other CMake mode directly."""
+          import os
+          from pathlib import Path
+          import sys
+          from profile_process import run
+          
+          
+          def is_configure(argv):
+              if not argv or any(x in argv for x in
+                                 ("--build", "--install", "--version", "--help", "-E", "-P", "--find-package")):
+                  return False
+              return any(x in ("-S", "-B") or x.startswith("-D") or
+                         (not x.startswith("-") and (Path(x) / "CMakeLists.txt").is_file()) for x in argv)
+          
+          
+          def main(argv=None):
+              argv = sys.argv[1:] if argv is None else argv
+              real = os.environ["S10_REAL_CMAKE"]
+              command = [real, *argv]
+              if is_configure(argv):
+                  return run("configure", Path(os.environ["S10_STAGE_DIR"]), command)
+              os.execv(real, command)
+          
+          
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          S10_PAYLOAD_aa78b2868134
+          cat > /tmp/s10-tools/summarize_stages.py <<'S10_PAYLOAD_64a41d1eb160'
+          """Summarize disjoint process subtrees, keeping overlapping walls non-additive."""
+          import argparse
+          from collections import defaultdict
+          import json
+          from pathlib import Path
+          
+          
+          def union_seconds(intervals):
+              total = 0
+              end = None
+              for start, stop in sorted(intervals):
+                  if end is None or start > end:
+                      total += stop - start
+                  elif stop > end:
+                      total += stop - end
+                  end = stop if end is None else max(end, stop)
+              return total / 1e9
+          
+          
+          def summarize(rows):
+              roots = [r for r in rows if r["kind"] == "build-total"]
+              if len(roots) != 1 or any(r["exit_code"] != 0 for r in rows):
+                  raise ValueError("Exactly one successful whole-build record and successful children required")
+              root = roots[0]
+              stages = [r for r in rows if r is not root]
+              if len({r["pid"] for r in rows}) != len(rows):
+                  raise ValueError("Duplicate launcher process IDs")
+              if any(root["pid"] not in r["ancestors"] for r in stages):
+                  raise ValueError("Stage outside the measured build process tree")
+              stage_pids = {r["pid"] for r in stages}
+              outermost = [r for r in stages if not stage_pids.intersection(r["ancestors"])]
+              groups = defaultdict(float)
+              for row in outermost:
+                  groups[row["kind"]] += row["child_user_s"] + row["child_system_s"]
+              total_cpu = root["child_user_s"] + root["child_system_s"]
+              residual = total_cpu - sum(groups.values())
+              if residual < -0.02:
+                  raise ValueError("Overlapping or inconsistent subprocess CPU accounting")
+              unions = {}
+              for kind in sorted({r["kind"] for r in stages}):
+                  unions[kind] = union_seconds([(r["start_ns"], r["end_ns"]) for r in stages if r["kind"] == kind])
+              top = sorted(stages, key=lambda r: r["child_user_s"] + r["child_system_s"], reverse=True)
+              return {"scope": "Diagnostic only; no performance-target verdict or hardware qualification",
+                      "whole_build_wall_s": (root["end_ns"] - root["start_ns"]) / 1e9,
+                      "total_child_cpu_s": total_cpu,
+                      "stage_outermost_cpu_s": dict(groups),
+                      "unattributed_cpu_s": residual,
+                      "unattributed_includes": "colcon/Make orchestration, unwrapped processes and launcher startup/overhead",
+                      "nested_stage_records": len(stages) - len(outermost),
+                      "stage_record_counts": {k: sum(r["kind"] == k for r in stages) for k in unions},
+                      "stage_union_wall_s_nonadditive": unions,
+                      "largest_process_subtrees": top[:25],
+                      "limitations": "CPU groups count disjoint outermost stage subtrees. Nested children stay in the parent stage; raw records retain their identity. Stage walls overlap and must not be added. Launcher overhead makes this unsuitable for acceptance timings."}
+          
+          
+          def main(argv=None):
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument("records", type=Path)
+              p.add_argument("out", type=Path)
+              args = p.parse_args(argv)
+              rows = [json.loads(f.read_text()) for f in sorted(args.records.glob("*.json"))]
+              report = summarize(rows)
+              args.out.write_text(json.dumps(report, indent=2) + "\n")
+              print(json.dumps(report, indent=2))
+          
+          
+          if __name__ == "__main__":
+              main()
+          S10_PAYLOAD_64a41d1eb160
+          cat > /tmp/s10-tools/toy_integration.py <<'S10_PAYLOAD_5cd315cbd69c'
+          """Native CMake launcher smoke gate on owned tiny sources, not SDK behavior."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from summarize_stages import summarize
+          
+          
+          def build(root, cmake, injected):
+              dest = root / ("instrumented" if injected else "ordinary")
+              cmd = [cmake, "-S", str(root / "source"), "-B", str(dest), "-DCMAKE_BUILD_TYPE=Release"]
+              if injected:
+                  cmd.append("-DCMAKE_PROJECT_INCLUDE=" + os.environ["S10_RULES_FILE"])
+              subprocess.run(cmd, check=True)
+              subprocess.run([cmake, "--build", str(dest), "-j", "2"], check=True)
+              output = subprocess.check_output([str(dest / "toy")], text=True)
+              if output != "9\n":
+                  raise RuntimeError("Owned toy output changed")
+              return output
+          
+          
+          def main():
+              if sys.argv[1:2] == ["--child"]:
+                  build(Path(sys.argv[2]), shutil.which("cmake"), True)
+                  return
+              here = Path(__file__).resolve().parent
+              out = Path(sys.argv[1]).resolve()
+              out.mkdir(parents=True, exist_ok=False)
+              with tempfile.TemporaryDirectory(prefix="s10-stage-toy-") as tmp:
+                  root = Path(tmp)
+                  src = root / "source"
+                  src.mkdir()
+                  (src / "seed.hpp").write_text("#define SEED 4\n")
+                  (src / "main.cpp").write_text('#include <iostream>\n#include "generated.hpp"\nint helper();\nint main(){std::cout << helper()+SEED << "\\n";}\n')
+                  (src / "helper.cpp").write_text("int helper(){return 5;}\n")
+                  (src / "CMakeLists.txt").write_text('''cmake_minimum_required(VERSION 3.16)
+          project(owned_toy LANGUAGES CXX)
+          add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated.hpp"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/seed.hpp"
+                    "${CMAKE_CURRENT_BINARY_DIR}/generated.hpp"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/seed.hpp")
+          add_executable(toy main.cpp helper.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated.hpp")
+          target_include_directories(toy PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+          ''')
+                  ordinary = build(root, os.environ["S10_REAL_CMAKE"], False)
+                  env = dict(os.environ, S10_STAGE_DIR=str(out / "records"))
+                  subprocess.run([sys.executable, str(here / "profile_process.py"), "--out", env["S10_STAGE_DIR"],
+                                  "--kind", "build-total", "--", sys.executable, str(Path(__file__).resolve()),
+                                  "--child", str(root)], env=env, check=True)
+                  rows = [json.loads(p.read_text()) for p in (out / "records").glob("*.json")]
+                  report = summarize(rows)
+                  counts = report["stage_record_counts"]
+                  for kind, minimum in (("configure", 1), ("compile", 2), ("link", 1), ("custom", 1)):
+                      if counts.get(kind, 0) < minimum:
+                          raise RuntimeError(f"CMake failed to launch {kind}: {counts}")
+                  report.update(scope="Owned native CMake toy integration, not SDK or acceptance performance",
+                                ordinary_output=ordinary, instrumented_output="9\n", all_four_stage_hooks_observed=True,
+                                sha256={"../../" + name: hashlib.sha256((here / name).read_bytes()).hexdigest()
+                                        for name in ("profile_process.py", "cmake_stage_wrapper.py", "summarize_stages.py", "toy_integration.py")})
+                  (out / "integration.json").write_text(json.dumps(report, indent=2) + "\n")
+                  print("S10_TOY_STAGE_INTEGRATION_OK", json.dumps(counts))
+          
+          
+          if __name__ == "__main__":
+              main()
+          S10_PAYLOAD_5cd315cbd69c
+          mkdir -p /tmp/s10-stage-bin /tmp/s10-stages
+          cp /tmp/s10-tools/cmake_stage_wrapper.py /tmp/s10-stage-bin/cmake
+          chmod 755 /tmp/s10-stage-bin/cmake
+          python3 - <<'S10_RULES'
+          from pathlib import Path
+          rules = []
+          for kind, prop in [('compile', 'COMPILE'), ('link', 'LINK'), ('custom', 'CUSTOM')]:
+              rules.append('set_property(GLOBAL PROPERTY RULE_LAUNCH_'+prop+' "/usr/bin/python3 /tmp/s10-tools/profile_process.py --out $ENV{S10_STAGE_DIR} --kind '+kind+' --")')
+          Path('/tmp/s10-stages/rules.cmake').write_text('\n'.join(rules)+'\n')
+          S10_RULES
+      - name: Verify all stage hooks on owned native toy
+        run: |
+          set -euo pipefail
+          export S10_REAL_CMAKE=/usr/bin/cmake S10_RULES_FILE=/tmp/s10-stages/rules.cmake
+          export PYTHONPATH=/tmp/s10-tools PATH=/tmp/s10-stage-bin:$PATH
+          python3 /tmp/s10-tools/toy_integration.py /tmp/s10-toy-evidence
+      - name: Build candidate with diagnostic stage hooks
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-profile
@@ -3605,76 +3857,40 @@ jobs:
           set +u
           source /opt/ros/humble/setup.bash
           set -u
-          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON
-      - name: Check main no longer parses rclcpp
-        if: ${{ !inputs.run_builds }}
-        run: |
-          python3 - <<'S10_DEPENDENCIES'
-          import json
-          from pathlib import Path
-          root = Path('/tmp/s10-profile/build/drdds/CMakeFiles/s10_build_core.dir')
-          matches = list(root.rglob('main.cpp.o.d'))
-          assert len(matches) == 1, matches
-          data = matches[0].read_text().replace('\\\n', ' ')
-          dependencies = data.split()
-          heavy = [p for p in dependencies if '/rclcpp/' in p]
-          assert not heavy, heavy
-          print('S10_MAIN_RCLCPP_HEADER_FREE', json.dumps({'rclcpp_headers': heavy}))
-          S10_DEPENDENCIES
-      - name: Inspect compiled main symbols
-        if: ${{ !inputs.run_builds }}
-        run: |
-          python3 - <<'S10_SYMBOLS'
-          import json, re, subprocess
-          from pathlib import Path
-          root = Path('/tmp/s10-profile/build/drdds/CMakeFiles/s10_build_core.dir')
-          reports = []
-          for rel in ('main.cpp.o', 'run_policy/s10_policy_runner.cpp.o', 'interface/user_command/gamepad_interface.cpp.o'):
-              matches = [p for p in root.rglob('*.cpp.o') if str(p).endswith(rel)]
-              assert len(matches) == 1, (rel, matches)
-              obj = matches[0]
-              text = subprocess.check_output(['nm', '--print-size', '--size-sort', '--demangle', str(obj)], text=True)
-              symbols = []
-              for line in text.splitlines():
-                  match = re.match(r'^([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([A-Za-z])\s+(.+)$', line)
-                  if match and match[3] in 'TtWw':
-                      symbols.append({'bytes': int(match[2], 16), 'kind': match[3], 'name': match[4]})
-              symbols.sort(key=lambda item: item['bytes'], reverse=True)
-              mentions = {}
-              for marker in ('rclcpp::', 'Eigen::', 'Ort::', 'DdsInterface', 'DdsCommandInterface', 'QwStateMachine', 'nlohmann::'):
-                  found = [item for item in symbols if marker in item['name']]
-                  mentions[marker] = {'count': len(found), 'bytes': sum(item['bytes'] for item in found)}
-              top = []
-              for item in symbols[:25]:
-                  top.append({'bytes': item['bytes'], 'kind': item['kind'], 'name': item['name'][:600], 'name_truncated': len(item['name']) > 600})
-              reports.append({'object': rel, 'object_size_bytes': obj.stat().st_size,
-                              'defined_text_symbol_count': len(symbols), 'defined_text_symbol_bytes': sum(item['bytes'] for item in symbols),
-                              'name_mentions': mentions, 'largest_defined_text_symbols': top})
-          print('BEGIN_MAIN_SYMBOL_REPORT')
-          print(json.dumps({'scope': 'Static object symbol sizes, not compiler CPU timings or runtime latency. Name marker categories overlap.', 'objects': reports}, indent=2))
-          print('END_MAIN_SYMBOL_REPORT')
-          S10_SYMBOLS
-      - name: Validate six SDK topics on isolated localhost graph
-        if: ${{ !inputs.run_builds }}
+          export S10_REAL_CMAKE=/usr/bin/cmake S10_STAGE_DIR=/tmp/s10-stages/records
+          export PYTHONPATH=/tmp/s10-tools PATH=/tmp/s10-stage-bin:$PATH
+          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 python3 /tmp/s10-tools/profile_process.py --kind build-total --out /tmp/s10-stages/records -- colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON -DCMAKE_PROJECT_INCLUDE=/tmp/s10-stages/rules.cmake
+      - name: Summarize disjoint process stages
         run: |
           set -euo pipefail
-          set +u
-          source /opt/ros/humble/setup.bash
-          source /tmp/s10-profile/install/local_setup.bash
-          set -u
-          python3 -B /tmp/s10-tools/verify_ros.py "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy" /tmp/s10-profile/src/S10_sdk_deploy /tmp/s10-ros-results
+          python3 /tmp/s10-tools/summarize_stages.py /tmp/s10-stages/records /tmp/s10-stages/summary.json
+          PYTHONPATH=/tmp/s10-tools python3 - <<'S10_CONTEXT'
+          import hashlib, json, platform, shutil, subprocess
+          from pathlib import Path
+          from s10_fixture import BASE, PATCHES
+          out = Path('/tmp/s10-stages')
+          summary = json.loads((out/'summary.json').read_text())
+          helpers = ['profile_process.py', 'cmake_stage_wrapper.py', 'summarize_stages.py', 'toy_integration.py']
+          summary['sha256'] = {'../../'+n: hashlib.sha256((Path('/tmp/s10-tools')/n).read_bytes()).hexdigest() for n in helpers}
+          summary['sha256'].update({'../../../'+p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in PATCHES})
+          summary['baseline_ref'] = BASE
+          summary['platform'] = [platform.system(), platform.machine()]
+          summary['compiler'] = subprocess.check_output(['g++', '--version'], text=True).splitlines()[0]
+          assert summary['platform']==['Linux','aarch64']
+          assert summary['stage_record_counts'].get('configure')==2, summary['stage_record_counts']
+          assert summary['stage_record_counts'].get('compile',0)>=21, summary['stage_record_counts']
+          for package in ('drdds','s10_sdk_deploy'):
+              shutil.copyfile('/tmp/s10-profile/build/'+package+'/compile_commands.json', out/(package+'-compile-commands.json'))
+          (out/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
+          S10_CONTEXT
       - name: Print retained measurement evidence
         if: always()
         run: |
-          python3 - <<'PYREPORT'
+          python3 - <<'S10_EVIDENCE'
           from pathlib import Path
-          import base64
-          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results')):
-              prefix = 'ros/' if root.name == 's10-ros-results' else ''
-              for p in sorted(root.rglob('*')):
-                  if p.is_file() and p.suffix in ('.log', '.json', '.diff', '.bin'):
-                      name = prefix + str(p.relative_to(root)) + ('.b64' if p.suffix == '.bin' else '')
-                      print('\nBEGIN '+name)
-                      print(base64.b64encode(p.read_bytes()).decode() if p.suffix == '.bin' else p.read_text(errors='replace'))
-                      print('END '+name)
-          PYREPORT
+          for root, prefix in [(Path('/tmp/s10-stages'), 'stage/'), (Path('/tmp/s10-toy-evidence'), 'toy/')]:
+              for p in sorted(root.rglob('*.json')):
+                  print('\nBEGIN '+prefix+str(p.relative_to(root)))
+                  print(p.read_text())
+                  print('END '+prefix+str(p.relative_to(root)))
+          S10_EVIDENCE
