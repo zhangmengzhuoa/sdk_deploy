@@ -3845,7 +3845,7 @@ jobs:
         run: |
           set -euo pipefail
           export S10_REAL_CMAKE=/usr/bin/cmake S10_RULES_FILE=/tmp/s10-stages/rules.cmake
-          export PYTHONPATH=/tmp/s10-tools PATH=/tmp/s10-stage-bin:$PATH
+          export PYTHONPATH=/tmp/s10-tools:${PYTHONPATH:-} PATH=/tmp/s10-stage-bin:$PATH
           python3 /tmp/s10-tools/toy_integration.py /tmp/s10-toy-evidence
       - name: Build candidate with diagnostic stage hooks
         run: |
@@ -3858,7 +3858,7 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           export S10_REAL_CMAKE=/usr/bin/cmake S10_STAGE_DIR=/tmp/s10-stages/records
-          export PYTHONPATH=/tmp/s10-tools PATH=/tmp/s10-stage-bin:$PATH
+          export PYTHONPATH=/tmp/s10-tools:${PYTHONPATH:-} PATH=/tmp/s10-stage-bin:$PATH
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 python3 /tmp/s10-tools/profile_process.py --kind build-total --out /tmp/s10-stages/records -- colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON -DS10_PIPELINE_BUILD=ON -DCMAKE_PROJECT_INCLUDE=/tmp/s10-stages/rules.cmake
       - name: Summarize disjoint process stages
         run: |
