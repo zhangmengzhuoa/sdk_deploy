@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-tools
-          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_c8898c8853a6'
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_f0288c640ade'
           """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
           
           No robot process, ROS node or model execution. Works on the pinned Git tree only.
@@ -200,6 +200,21 @@ jobs:
           
           
           def inspect_build(work, logs, phase, target):
+              # Dependency inspection is outside the measured build invocation.
+              sdk_objects = work / "build/s10_sdk_deploy/CMakeFiles/rl_deploy.dir"
+              dependency_report = {}
+              for dep in sorted(sdk_objects.rglob("*.o.d")):
+                  content = dep.read_text()
+                  dependency_report[str(dep.relative_to(sdk_objects))] = {
+                      "full_json": "include/utils/json.hpp" in content,
+                      "forward_json": "include/utils/json_fwd.hpp" in content,
+                  }
+              require(dependency_report, "Missing SDK compiler dependency records")
+              if "-DS10_SERIALIZED_DDS=ON" in (logs / "settings.json").read_text():
+                  full_users = [n for n, value in dependency_report.items() if value["full_json"]]
+                  require(full_users == ["interface/user_command/gamepad_interface.cpp.o.d"],
+                          f"Unexpected full JSON dependencies: {full_users}")
+              write(logs / (phase + "-json-dependencies.json"), dependency_report)
               install = work / "install"
               exe = install / PACKAGE / "lib" / PACKAGE / "rl_deploy"
               check_elf(exe, target)
@@ -332,8 +347,8 @@ jobs:
                   main(parser.parse_args())
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
-          S10_PAYLOAD_c8898c8853a6
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_b7a7923e68f0'
+          S10_PAYLOAD_f0288c640ade
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_6d0f72c9c15e'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -349,7 +364,8 @@ jobs:
           MODEL_SHA256 = "92db62c118c4ebad3da8bfedb89691f8caae8803966b472b4ce541e1a32f2d0d"
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
                      HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
-                     HERE / "serialized-dds.patch", HERE / "json-forward.patch"]
+                     HERE / "serialized-dds.patch", HERE / "json-forward.patch",
+                     HERE / "unused-json-include.patch"]
           
           
           def digest(path):
@@ -388,7 +404,7 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_b7a7923e68f0
+          S10_PAYLOAD_6d0f72c9c15e
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -2804,6 +2820,19 @@ jobs:
           +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
           +SOFTWARE.
           S10_PAYLOAD_a3850cbc6cbe
+          cat > /tmp/s10-tools/unused-json-include.patch <<'S10_PAYLOAD_35dd40c7ba40'
+          diff --git a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
+          --- a/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
+          +++ b/src/S10_sdk_deploy/state_machine/quadruped_wheel/rl_control_state.hpp
+          @@ -14,7 +14,6 @@
+           #include "s10_policy_runner.hpp"
+           #include "robot_interface.h"
+           #include "user_command_interface.h"
+          -#include "json.hpp"
+           #include "basic_function.hpp"
+           
+           namespace qw {
+          S10_PAYLOAD_35dd40c7ba40
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
