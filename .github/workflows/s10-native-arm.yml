@@ -36,9 +36,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-tools
-          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_81dacb51a150'
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_c8898c8853a6'
           """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
-
+          
           No robot process, ROS node or model execution. Works on the pinned Git tree only.
           """
           import argparse
@@ -55,30 +55,30 @@ jobs:
           import tempfile
           import time
           from datetime import datetime, timezone
-
+          
           from s10_fixture import (BASE, HERE, MODEL, MODEL_SHA256, PATCHES, SDK,
                                    apply_in_copy, digest, edit_fixture)
-
+          
           DRDDS = Path("src/drdds")
           PACKAGE = "s10_sdk_deploy"
           LIBS = ("generator_c", "typesupport_c", "typesupport_cpp",
                   "typesupport_introspection_c", "typesupport_introspection_cpp",
                   "typesupport_fastrtps_c", "typesupport_fastrtps_cpp", "generator_py")
-
-
+          
+          
           def require(ok, message):
               if not ok:
                   raise RuntimeError(message)
-
-
+          
+          
           def write(path, data):
               path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-
+          
+          
           def record(command, **kw):
               return subprocess.check_output(command, text=True, stderr=subprocess.STDOUT, **kw).strip()
-
-
+          
+          
           def preflight(args):
               machine = platform.machine()
               require(sys.platform == "linux" and machine in ("aarch64", "x86_64"),
@@ -114,8 +114,8 @@ jobs:
                   "scope": "Build and install only. Neither hardware identity nor runtime correctness is certified.",
                   "cache": "Fresh trees per pair member, no compiler cache. OS page cache is not flushed.",
               }
-
-
+          
+          
           def extract_snapshot(archive, work):
               # A fixed git archive may contain relative .so symlinks. Do not follow a link
               # while unpacking any file. Refuse anything leaving this private directory.
@@ -145,8 +145,8 @@ jobs:
                   path.symlink_to(link)
               for path, _ in links:
                   require(work.resolve() in path.resolve(strict=True).parents, "Invalid archive link")
-
-
+          
+          
           def prepare(work, archive, candidate, target):
               extract_snapshot(archive, work)
               require(digest(work / MODEL) == MODEL_SHA256, "Policy model missing or unexpected")
@@ -157,16 +157,16 @@ jobs:
                   apply_in_copy(work, PATCHES)
               require(not any((work / p).exists() for p in ("build", "install", "log")),
                       "Reused workspace")
-
-
+          
+          
           def check_elf(path, target):
               with path.open("rb") as f:
                   head = f.read(20)
               require(head[:6] == b"\x7fELF\x02\x01" and len(head) == 20 and
                       int.from_bytes(head[18:20], "little") == {"arm": 183, "x86": 62}[target],
                       f"Expected a native 64-bit ELF file: {path.name}")
-
-
+          
+          
           def build_env(work, jobs):
               env = dict(os.environ)
               for key in ("CMAKE_TOOLCHAIN_FILE", "CMAKE_GENERATOR_PLATFORM", "COLCON_DEFAULTS_FILE",
@@ -178,17 +178,17 @@ jobs:
                          COLCON_HOME=str(work / ".colcon"), CC="gcc", CXX="g++",
                          CMAKE_EXPORT_COMPILE_COMMANDS="ON")
               return env
-
-
+          
+          
           def command(target, candidate):
               args = ["colcon", "build", "--base-paths", "src", "--executor", "sequential",
                       "--packages-up-to", PACKAGE, "--event-handlers", "console_direct+",
                       "--cmake-args", "-DBUILD_PLATFORM=" + target, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
               if candidate:
-                  args.append("-DDRDDS_BATCH_GENERATED=ON")
+                  args.extend(["-DDRDDS_BATCH_GENERATED=ON", "-DS10_SERIALIZED_DDS=ON"])
               return args
-
-
+          
+          
           def invoke(work, env, command_line, logs, phase):
               with (logs / (phase + ".log")).open("xb") as log:
                   start = time.perf_counter()
@@ -197,8 +197,8 @@ jobs:
                   elapsed = time.perf_counter() - start
               require(process.returncode == 0, f"colcon failed, see {logs}/{phase}.log")
               return elapsed
-
-
+          
+          
           def inspect_build(work, logs, phase, target):
               install = work / "install"
               exe = install / PACKAGE / "lib" / PACKAGE / "rl_deploy"
@@ -224,8 +224,8 @@ jobs:
               write(logs / (phase + "-objects.json"), objects)
               return {"rl_deploy_sha256": digest(exe), "libraries": libs, "interfaces": manifest,
                       "object_count": len(objects)}, objects
-
-
+          
+          
           def object_delta(old, new, candidate):
               require(old.keys() == new.keys(), "Object set changed unexpectedly")
               changes = sorted(n for n in new if new[n] != old[n])
@@ -235,8 +235,8 @@ jobs:
               if candidate:
                   require(len(changes) == 1, f"Unrelated objects rebuilt: {changes}")
               return changes
-
-
+          
+          
           def one_build(args, archive, index, candidate, target):
               label = "candidate" if candidate else "baseline"
               logs = args.out / f"{index:02d}-{label}"
@@ -273,8 +273,8 @@ jobs:
                             "unity_objects": unity_files}
                   write(logs / "result.json", result)
                   return result
-
-
+          
+          
           def compare(rows):
               require(rows, "Need at least one pair")
               for pair in rows:
@@ -296,8 +296,8 @@ jobs:
                       "each_pair_within_time_limit": all(r <= limit for r in ratios),
                   }
               return summary
-
-
+          
+          
           def main(args):
               args.repo = args.repo.resolve()
               args.out = args.out.absolute()
@@ -320,8 +320,8 @@ jobs:
               write(args.out / "summary.json", result)
               print(json.dumps(result, indent=2))
               print("Build-only timings. No inference, simulation, device test or bounty result.")
-
-
+          
+          
           if __name__ == "__main__":
               parser = argparse.ArgumentParser(description=__doc__)
               parser.add_argument("repo", type=Path, help="Git checkout containing the pinned commit")
@@ -332,8 +332,8 @@ jobs:
                   main(parser.parse_args())
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
-          S10_PAYLOAD_81dacb51a150
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_8e69ff401a5a'
+          S10_PAYLOAD_c8898c8853a6
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_022d06f2c49f'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -348,7 +348,8 @@ jobs:
           MODEL = SDK / "policy/policy.onnx"
           MODEL_SHA256 = "92db62c118c4ebad3da8bfedb89691f8caae8803966b472b4ce541e1a32f2d0d"
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
-                     HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch"]
+                     HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
+                     HERE / "serialized-dds.patch"]
           
           
           def digest(path):
@@ -387,7 +388,7 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_8e69ff401a5a
+          S10_PAYLOAD_022d06f2c49f
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -1419,7 +1420,7 @@ jobs:
            set(GAMEPAD_SDK_PATH "${THIRD_PARTY}/gamepad")
            include_directories(${GAMEPAD_SDK_PATH}/include)
           S10_PAYLOAD_817726cc0d8b
-          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_5ce88582f9f8'
+          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_e0dcf448b207'
           """Run the upstream S10 policy against synthetic input, without ROS or hardware."""
           import argparse
           import hashlib
@@ -1436,6 +1437,8 @@ jobs:
           from pathlib import Path
           from s10_fixture import (BASE, GAINS, HERE, MODEL, MODEL_SHA256, PATCHES, RUNNER,
                                    SDK, apply_in_copy, digest, edit_fixture)
+          
+          POLICY_PATCH = next(p for p in PATCHES if p.name == "policy-out-of-line.patch")
           
           STEPS = 153
           FRAME = struct.Struct("=80f")
@@ -1480,7 +1483,7 @@ jobs:
                   (root / rel).parent.mkdir(exist_ok=True, parents=True)
                   shutil.copyfile(args.repo / rel, root / rel)
               if candidate:
-                  apply_in_copy(root, [PATCHES[0], PATCHES[-1]])
+                  apply_in_copy(root, [PATCHES[0], POLICY_PATCH])
               if sys.platform == "darwin":
                   # Only these two unused includes in common_types.h are Linux-specific.
                   header = sdk / "include/types/common_types.h"
@@ -1572,7 +1575,7 @@ jobs:
                   "darwin_omits_unused_timerfd_and_epoll_in_copy": sys.platform == "darwin",
                   "darwin_clock_id_overload_in_probe": sys.platform == "darwin",
                   "frames_per_variant": 2 * STEPS, "floats_per_frame": 80,
-                  "sha256": {p.name: digest(p) for p in (HERE / "policy_probe.cpp", PATCHES[0], PATCHES[-1],
+                  "sha256": {p.name: digest(p) for p in (HERE / "policy_probe.cpp", PATCHES[0], POLICY_PATCH,
                              HERE / "darwin_clock_compat.hpp",
                              HERE / "s10_fixture.py", Path(__file__), args.repo / RUNNER,
                              args.ort_headers / "onnxruntime_c_api.h")},
@@ -1595,7 +1598,7 @@ jobs:
               parser.add_argument("--eigen", type=Path)
               parser.add_argument("--ort-headers", type=Path)
               run(parser.parse_args())
-          S10_PAYLOAD_5ce88582f9f8
+          S10_PAYLOAD_e0dcf448b207
           cat > /tmp/s10-tools/policy_probe.cpp <<'S10_PAYLOAD_2477b5a850be'
           // Offline policy regression. No ROS nodes, hardware interfaces, state machine or network.
           #include <cmath>
@@ -2052,6 +2055,523 @@ jobs:
           }
           #endif
           S10_PAYLOAD_b2d8821ca4db
+          cat > /tmp/s10-tools/serialized-dds.patch <<'S10_PAYLOAD_0536519409b1'
+          diff --git a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+          --- a/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+          +++ b/src/S10_sdk_deploy/interface/robot/hardware/dds_interface.hpp
+          @@ -13,6 +13,7 @@
+           
+           
+           #include "common_types.h"
+          +#include "s10_dds_transport.hpp"
+           #include "robot_interface.h"
+           #include "dds_types.h"
+           
+          @@ -49,10 +50,10 @@
+               double time_stamp_;
+               float remain_bat;
+           
+          -    rclcpp::Publisher<drdds::msg::JointsDataCmd>::SharedPtr joint_cmd_pub_;
+          -    rclcpp::Subscription<drdds::msg::JointsData>::SharedPtr joint_data_sub_;
+          -    rclcpp::Subscription<drdds::msg::ImuData>::SharedPtr imu_data_sub_;
+          -    rclcpp::Subscription<drdds::msg::BatteryData>::SharedPtr health_data_sub_;
+          +    s10_dds::Publisher<drdds::msg::JointsDataCmd>::SharedPtr joint_cmd_pub_;
+          +    s10_dds::Subscription<drdds::msg::JointsData>::SharedPtr joint_data_sub_;
+          +    s10_dds::Subscription<drdds::msg::ImuData>::SharedPtr imu_data_sub_;
+          +    s10_dds::Subscription<drdds::msg::BatteryData>::SharedPtr health_data_sub_;
+           
+           
+               bool IsDataUpdatedFinished() {
+          @@ -124,12 +125,12 @@
+                   joint_data_id_.resize(dof_num_);
+                   battery_data_.resize(BATTERY_DATA_SIZE);
+           
+          -        joint_cmd_pub_ = node_->create_publisher<drdds::msg::JointsDataCmd>("/JOINTS_CMD", 10);
+          -        joint_data_sub_ = node_->create_subscription<drdds::msg::JointsData>("/JOINTS_DATA", 10,
+          +        joint_cmd_pub_ = s10_dds::create_publisher<drdds::msg::JointsDataCmd>(node_, "/JOINTS_CMD", 10);
+          +        joint_data_sub_ = s10_dds::create_subscription<drdds::msg::JointsData>(node_, "/JOINTS_DATA", 10,
+                                               std::bind(&DdsInterface::Handler, this,std::placeholders::_1));
+          -        imu_data_sub_ = node_->create_subscription<drdds::msg::ImuData>("/IMU_DATA", 10,
+          +        imu_data_sub_ = s10_dds::create_subscription<drdds::msg::ImuData>(node_, "/IMU_DATA", 10,
+                                               std::bind(&DdsInterface::HandlerIMU, this, std::placeholders::_1));
+          -        health_data_sub_ = node_->create_subscription<drdds::msg::BatteryData>("/BATTERY_DATA", 10,
+          +        health_data_sub_ = s10_dds::create_subscription<drdds::msg::BatteryData>(node_, "/BATTERY_DATA", 10,
+                                               std::bind(&DdsInterface::HandlerHealth, this, std::placeholders::_1));
+                   
+                   sleep(1);
+          diff --git a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp b/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
+          --- a/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
+          +++ b/src/S10_sdk_deploy/interface/user_command/dds_command_interface.hpp
+          @@ -12,6 +12,7 @@
+           #pragma once
+           
+           #include "user_command_interface.h"
+          +#include "s10_dds_transport.hpp"
+           #include "drdds/msg/steer.hpp"
+           #include "std_msgs/msg/string.hpp"
+           #include "rclcpp/rclcpp.hpp"
+          @@ -29,8 +30,8 @@
+           class DdsCommandInterface : public UserCommandInterface {
+           private:
+               rclcpp::Node::SharedPtr node_;
+          -    rclcpp::Subscription<drdds::msg::Steer>::SharedPtr steer_sub_;
+          -    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr key_sub_;
+          +    s10_dds::Subscription<drdds::msg::Steer>::SharedPtr steer_sub_;
+          +    s10_dds::Subscription<std_msgs::msg::String>::SharedPtr key_sub_;
+           
+               std::mutex cmd_mutex_;
+           
+          @@ -118,12 +119,12 @@
+                   }
+           
+                   // 订阅 /STEER 话题（轴指令），参考 basic_server 发出端
+          -        steer_sub_ = node_->create_subscription<drdds::msg::Steer>(
+          +        steer_sub_ = s10_dds::create_subscription<drdds::msg::Steer>(node_,
+                       "/STEER", 10,
+                       std::bind(&DdsCommandInterface::SteerCallback, this, std::placeholders::_1));
+           
+                   // 订阅 /GAMEPAD_KEY 话题（按键），参考 basic_server 发出端
+          -        key_sub_ = node_->create_subscription<std_msgs::msg::String>(
+          +        key_sub_ = s10_dds::create_subscription<std_msgs::msg::String>(node_,
+                       "/GAMEPAD_KEY", 10,
+                       std::bind(&DdsCommandInterface::KeyCallback, this, std::placeholders::_1));
+           
+          diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
+          --- a/src/S10_sdk_deploy/CMakeLists.txt
+          +++ b/src/S10_sdk_deploy/CMakeLists.txt
+          @@ -16,6 +16,11 @@
+           
+           # 配置选项
+           set(BUILD_PLATFORM "x86" CACHE STRING "Target platform (x86 or arm)")
+          +
+          +option(S10_SERIALIZED_DDS "Use serialized ROS endpoints for the SDK's inter-process DDS" OFF)
+          +if(S10_SERIALIZED_DDS)
+          +  add_definitions(-DS10_SERIALIZED_DDS)
+          +endif()
+           
+           if(BUILD_PLATFORM STREQUAL "arm")
+             set(CMAKE_C_COMPILER "aarch64-linux-gnu-gcc")
+          diff --git a/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/S10_sdk_deploy/include/utils/s10_dds_transport.hpp
+          @@ -0,0 +1,113 @@
+          +// Optional SDK transport adapter. BSD-3-Clause; see repository LICENSE.
+          +#pragma once
+          +
+          +#include <functional>
+          +#include <memory>
+          +#include <stdexcept>
+          +#include <string>
+          +#include <utility>
+          +#include "rclcpp/rclcpp.hpp"
+          +
+          +#if defined(S10_SERIALIZED_DDS)
+          +#include "rclcpp/generic_publisher.hpp"
+          +#include "rclcpp/generic_subscription.hpp"
+          +#include "rclcpp/serialization.hpp"
+          +#include "rclcpp/serialized_message.hpp"
+          +#include "rosidl_runtime_cpp/traits.hpp"
+          +#endif
+          +
+          +namespace s10_dds {
+          +
+          +#if defined(S10_SERIALIZED_DDS)
+          +
+          +// The SDK's RobotInterface creates a default inter-process node. Preserve the
+          +// ordinary typed implementation when this opt-in mode is disabled; generic ROS
+          +// endpoints do not support intra-process delivery or message loaning.
+          +inline void require_inter_process(const rclcpp::Node::SharedPtr& node) {
+          +    if (node->get_node_options().use_intra_process_comms()) {
+          +        throw std::invalid_argument("Disable S10_SERIALIZED_DDS for intra-process nodes");
+          +    }
+          +}
+          +
+          +template<class Message>
+          +using Subscription = rclcpp::GenericSubscription;
+          +
+          +template<class Message>
+          +class Publisher {
+          +public:
+          +    using SharedPtr = std::shared_ptr<Publisher<Message>>;
+          +
+          +    Publisher(const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          +              const rclcpp::QoS& qos) {
+          +        require_inter_process(node);
+          +        publisher_ = node->create_generic_publisher(
+          +            topic, rosidl_generator_traits::name<Message>(), qos);
+          +    }
+          +
+          +    void publish(const Message& message) const {
+          +        // A per-call buffer retains the typed publisher's concurrent-call
+          +        // behavior. The ROS typesupport performs the actual wire conversion.
+          +        rclcpp::SerializedMessage wire;
+          +        serialization_.serialize_message(&message, &wire);
+          +        publisher_->publish(wire);
+          +    }
+          +
+          +    std::size_t get_subscription_count() const {
+          +        return publisher_->get_subscription_count();
+          +    }
+          +    rclcpp::QoS get_actual_qos() const { return publisher_->get_actual_qos(); }
+          +    const char* get_topic_name() const { return publisher_->get_topic_name(); }
+          +
+          +private:
+          +    rclcpp::Serialization<Message> serialization_;
+          +    rclcpp::GenericPublisher::SharedPtr publisher_;
+          +};
+          +
+          +template<class Message, class Callback>
+          +typename Subscription<Message>::SharedPtr create_subscription(
+          +    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          +    const rclcpp::QoS& qos, Callback&& callback) {
+          +    require_inter_process(node);
+          +    auto codec = std::make_shared<rclcpp::Serialization<Message>>();
+          +    return node->create_generic_subscription(
+          +        topic, rosidl_generator_traits::name<Message>(), qos,
+          +        [codec, callback = std::forward<Callback>(callback)](
+          +            std::shared_ptr<rclcpp::SerializedMessage> wire) {
+          +            auto decoded = std::make_shared<Message>();
+          +            codec->deserialize_message(wire.get(), decoded.get());
+          +            callback(decoded);
+          +        });
+          +}
+          +
+          +template<class Message>
+          +typename Publisher<Message>::SharedPtr create_publisher(
+          +    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          +    const rclcpp::QoS& qos) {
+          +    return std::make_shared<Publisher<Message>>(node, topic, qos);
+          +}
+          +
+          +#else
+          +
+          +template<class Message>
+          +using Subscription = rclcpp::Subscription<Message>;
+          +
+          +template<class Message>
+          +using Publisher = rclcpp::Publisher<Message>;
+          +
+          +template<class Message, class Callback>
+          +typename Subscription<Message>::SharedPtr create_subscription(
+          +    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          +    const rclcpp::QoS& qos, Callback&& callback) {
+          +    return node->create_subscription<Message>(topic, qos, std::forward<Callback>(callback));
+          +}
+          +
+          +template<class Message>
+          +typename Publisher<Message>::SharedPtr create_publisher(
+          +    const rclcpp::Node::SharedPtr& node, const std::string& topic,
+          +    const rclcpp::QoS& qos) {
+          +    return node->create_publisher<Message>(topic, qos);
+          +}
+          +
+          +#endif
+          +
+          +}  // namespace s10_dds
+          S10_PAYLOAD_0536519409b1
+          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_c9f7ec89edf6'
+          """Build original and adapted interfaces, then exercise six localhost DDS topics.
+          
+          Run only in the isolated cloud Humble fixture. The upstream constructors publish
+          zero-gain reset messages to the private localhost graph; no FSM or robot starts.
+          """
+          import argparse
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          import tempfile
+          from s10_fixture import BASE, PATCHES, digest
+          
+          
+          CMAKE = r'''cmake_minimum_required(VERSION 3.16)
+          project(s10_loopback)
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          find_package(ament_cmake REQUIRED)
+          find_package(rclcpp REQUIRED)
+          find_package(drdds REQUIRED)
+          find_package(std_msgs REQUIRED)
+          add_executable(loopback "${PROBE}")
+          target_include_directories(loopback PRIVATE
+            "${S10_SOURCE}/include/types" "${S10_SOURCE}/include/utils"
+            "${S10_SOURCE}/interface/robot" "${S10_SOURCE}/interface/user_command"
+            "${S10_SOURCE}/third_party/eigen")
+          target_compile_options(loopback PRIVATE -w -fPIC)
+          if(SERIALIZED_MODE)
+            target_compile_definitions(loopback PRIVATE S10_SERIALIZED_DDS)
+          endif()
+          ament_target_dependencies(loopback rclcpp drdds std_msgs)
+          '''
+          
+          
+          def run(args):
+              if platform.system() != "Linux" or os.environ.get("ROS_DISTRO") != "humble":
+                  raise RuntimeError("Use the disposable Linux Humble cloud fixture")
+              for root in (args.original, args.candidate):
+                  if not (root / "interface/robot/hardware/s10_interface.hpp").is_file():
+                      raise RuntimeError("Expected pinned S10 package")
+              if args.out.exists():
+                  raise RuntimeError("Output directory must be new")
+              args.out.mkdir(parents=True)
+              env = dict(os.environ, ROS_LOCALHOST_ONLY="1", ROS_DOMAIN_ID="221",
+                         RMW_IMPLEMENTATION="rmw_fastrtps_cpp", CCACHE_DISABLE="1")
+              env.pop("ROS_DISCOVERY_SERVER", None)
+              env.pop("FASTRTPS_DEFAULT_PROFILES_FILE", None)
+              here = Path(__file__).resolve().parent
+              variants = (("original", args.original, False),
+                          ("adapter_off", args.candidate, False),
+                          ("adapter_on", args.candidate, True))
+              traces, builds = {}, {}
+              with tempfile.TemporaryDirectory(prefix="s10-loopback-") as work:
+                  work = Path(work)
+                  (work / "CMakeLists.txt").write_text(CMAKE)
+                  for label, source, enabled in variants:
+                      build = work / label
+                      log = args.out / (label + ".log")
+                      with log.open("w") as stream:
+                          commands = [
+                              ["cmake", "-S", str(work), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+                               "-DS10_SOURCE=" + str(source), "-DPROBE=" + str(here / "ros_loopback.cpp"),
+                               "-DSERIALIZED_MODE=" + ("ON" if enabled else "OFF")],
+                              ["cmake", "--build", str(build), "-j", "2"],
+                              [str(build / "loopback"), str(args.out / (label + ".bin"))],
+                          ]
+                          for command in commands:
+                              stream.write(json.dumps(command) + "\n"); stream.flush()
+                              subprocess.run(command, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                             check=True, timeout=180)
+                      data = (args.out / (label + ".bin")).read_bytes()
+                      if not data:
+                          raise RuntimeError("Empty loopback trace")
+                      if "S10_LOCALHOST_LOOPBACK_OK" not in log.read_text():
+                          raise RuntimeError("Loopback did not complete")
+                      traces[label] = data
+                      builds[label] = {"trace_bytes": len(data), "trace_sha256": hashlib.sha256(data).hexdigest(),
+                                       "mode": "serialized" if enabled else "typed"}
+              if len(set(traces.values())) != 1:
+                  raise RuntimeError("Original, default adapter and serialized adapter traces differ")
+              result = {
+                  "baseline": BASE, "platform": [platform.system(), platform.machine()],
+                  "scope": "Six-topic synthetic localhost graph. No FSM, simulation or robot. No hardware is connected.",
+                  "topics": ["/JOINTS_DATA", "/IMU_DATA", "/BATTERY_DATA", "/STEER", "/GAMEPAD_KEY", "/JOINTS_CMD"],
+                  "feedback_and_command_rounds": 3, "key_transition_cases": 4,
+                  "publisher_and_feedback_qos": "KeepLast(10), Reliable, Volatile, checked on actual endpoints",
+                  "checks": ["DDS discovery", "joint feedback and conversion", "IMU and timestamp",
+                             "battery callback", "steer axes", "G20/G12 key mapping", "wheel kp=0",
+                             "command kd/control word", "Stop clears axes", "exact decoded trace equivalence"],
+                  "variants": builds,
+                  "sha256": {p.name: digest(p) for p in [*PATCHES, here / "ros_loopback.cpp", Path(__file__)]},
+                  "limitations": "Serialized mode does not support intra-process endpoints or loaned messages. This is not a latency or real-time control qualification.",
+              }
+              (args.out / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+              print(json.dumps(result, indent=2))
+          
+          
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("original", type=lambda x: Path(x).resolve())
+              parser.add_argument("candidate", type=lambda x: Path(x).resolve())
+              parser.add_argument("out", type=lambda x: Path(x).resolve())
+              run(parser.parse_args())
+          S10_PAYLOAD_c9f7ec89edf6
+          cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_PAYLOAD_10c9d56c68c8'
+          // Synthetic localhost-only DDS regression. Never starts a state machine or robot.
+          #include "common_types.h"
+          #include "basic_function.hpp"
+          using namespace types;
+          #include "robot_interface.h"
+          using namespace interface;
+          #include "hardware/s10_interface.hpp"
+          #include "dds_command_interface.hpp"
+          #include <chrono>
+          #include <cmath>
+          #include <cstdlib>
+          #include <fstream>
+          #include <functional>
+          #include <stdexcept>
+          #include <thread>
+          #include <vector>
+          
+          static void require(bool ok, const char* message) {
+              if (!ok) throw std::runtime_error(message);
+          }
+          
+          template<class T>
+          static void append(std::ofstream& out, const T& value) {
+              out.write(reinterpret_cast<const char*>(&value), sizeof(value));
+          }
+          
+          template<class Derived>
+          static void append_vec(std::ofstream& out, const Eigen::MatrixBase<Derived>& value) {
+              for (int i = 0; i < value.size(); ++i) append(out, value(i));
+          }
+          
+          class ObservedS10 : public S10Interface {
+          public:
+              using S10Interface::S10Interface;
+              bool command_peer_ready() { return joint_cmd_pub_->get_subscription_count() > 0; }
+              void check_qos() {
+                  auto q = joint_cmd_pub_->get_actual_qos().get_rmw_qos_profile();
+                  require(q.depth == 10 && q.history == RMW_QOS_POLICY_HISTORY_KEEP_LAST &&
+                          q.reliability == RMW_QOS_POLICY_RELIABILITY_RELIABLE &&
+                          q.durability == RMW_QOS_POLICY_DURABILITY_VOLATILE, "Publisher QoS changed");
+                  for (const auto& sub : {std::static_pointer_cast<rclcpp::SubscriptionBase>(joint_data_sub_),
+                                         std::static_pointer_cast<rclcpp::SubscriptionBase>(imu_data_sub_),
+                                         std::static_pointer_cast<rclcpp::SubscriptionBase>(health_data_sub_)}) {
+                      auto s = sub->get_actual_qos().get_rmw_qos_profile();
+                      require(s.depth == q.depth && s.history == q.history &&
+                              s.reliability == q.reliability && s.durability == q.durability,
+                              "Feedback subscription QoS changed");
+                  }
+              }
+          };
+          
+          int main(int argc, char** argv) {
+              if (argc != 2) return 2;
+              require(std::getenv("ROS_LOCALHOST_ONLY") && std::string(std::getenv("ROS_LOCALHOST_ONLY")) == "1",
+                      "This fixture requires ROS_LOCALHOST_ONLY=1");
+              std::ofstream out(argv[1], std::ios::binary);
+              out.exceptions(std::ios::failbit | std::ios::badbit);
+              rclcpp::init(argc, argv);
+              {
+                  ObservedS10 robot("S10");
+                  MotionStateFeedback feedback;
+                  DdsCommandInterface input(RobotName::S10);
+                  input.SetMotionStateFeedback(&feedback);
+                  input.SetNode(robot.get_node());
+                  input.Start();
+                  robot.check_qos();
+                  auto peer = std::make_shared<rclcpp::Node>("s10_regression_peer");
+                  auto joints_pub = peer->create_publisher<drdds::msg::JointsData>("/JOINTS_DATA", 10);
+                  auto imu_pub = peer->create_publisher<drdds::msg::ImuData>("/IMU_DATA", 10);
+                  auto battery_pub = peer->create_publisher<drdds::msg::BatteryData>("/BATTERY_DATA", 10);
+                  auto steer_pub = peer->create_publisher<drdds::msg::Steer>("/STEER", 10);
+                  auto key_pub = peer->create_publisher<std_msgs::msg::String>("/GAMEPAD_KEY", 10);
+                  std::vector<drdds::msg::JointsDataCmd> commands;
+                  auto command_sub = peer->create_subscription<drdds::msg::JointsDataCmd>(
+                      "/JOINTS_CMD", 10, [&commands](drdds::msg::JointsDataCmd::SharedPtr msg) {
+                          // Ignore the constructor's zero-gain reset packets. These test
+                          // commands have explicit synthetic gains above 100.
+                          if (msg->data.joints_data[0].kp > 100) commands.push_back(*msg);
+                      });
+                  rclcpp::executors::SingleThreadedExecutor executor;
+                  executor.add_node(robot.get_node());
+                  executor.add_node(peer);
+                  auto wait = [&executor](const std::function<bool()>& done, const char* message) {
+                      auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+                      while (!done() && std::chrono::steady_clock::now() < end) {
+                          executor.spin_some();
+                          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                      }
+                      require(done(), message);
+                  };
+                  wait([&] { return joints_pub->get_subscription_count() && imu_pub->get_subscription_count() &&
+                                    battery_pub->get_subscription_count() && steer_pub->get_subscription_count() &&
+                                    key_pub->get_subscription_count() && robot.command_peer_ready(); }, "DDS discovery timed out");
+                  for (int pass = 0; pass < 3; ++pass) {
+                      drdds::msg::JointsData joints;
+                      joints.header.frame_id = 100 + pass;
+                      joints.header.stamp.sec = 20 + pass;
+                      joints.header.stamp.nanosec = 123456000;
+                      for (int i = 0; i < 16; ++i) {
+                          auto& j = joints.data.joints_data[i];
+                          j.position = 0.01f * (i + 1) * (pass + 1);
+                          j.velocity = -0.02f * (i + 1) * (pass + 1);
+                          j.torque = 0.05f * (i + 1);
+                          j.motion_temp = 30 + i + pass;
+                          j.driver_temp = 40 + i + pass;
+                          j.status_word = 100 + i + pass;
+                      }
+                      int before = robot.run_cnt_;
+                      joints_pub->publish(joints);
+                      wait([&] { return robot.run_cnt_ > before; }, "Joints callback missing");
+                      require(robot.GetJointPosition().size() == 16, "Joint vector size changed");
+                      append_vec(out, robot.GetJointPosition());
+                      append_vec(out, robot.GetJointVelocity());
+                      append_vec(out, robot.GetJointTorque());
+                      append_vec(out, robot.GetMotorTemperture());
+                      append_vec(out, robot.GetDriverTemperture());
+                      for (auto v : robot.GetDriverStatusWord()) append(out, v);
+                      for (auto v : robot.GetJointDataID()) append(out, v);
+                      append(out, robot.GetInterfaceTimeStamp());
+          
+                      drdds::msg::ImuData imu;
+                      imu.header.stamp.sec = 30 + pass;
+                      imu.header.stamp.nanosec = 654321000;
+                      imu.data.roll = 4.0f + pass; imu.data.pitch = -3.0f - pass; imu.data.yaw = 8.0f + pass;
+                      imu.data.omega_x = 0.1f; imu.data.omega_y = -0.2f; imu.data.omega_z = 0.3f;
+                      imu.data.acc_x = 0.5f; imu.data.acc_y = -0.6f; imu.data.acc_z = 9.8f;
+                      imu_pub->publish(imu);
+                      wait([&] { return robot.GetImuTimestamp() > 30 + pass; }, "IMU callback missing");
+                      append_vec(out, robot.GetImuRpy()); append_vec(out, robot.GetImuOmega()); append_vec(out, robot.GetImuAcc());
+                      append(out, robot.GetImuTimestamp());
+          
+                      drdds::msg::BatteryData battery;
+                      battery.data.resize(2);
+                      battery.data[0].battery_level = 71 + pass;
+                      battery.data[1].battery_level = 81 + pass;
+                      battery_pub->publish(battery);
+                      wait([&] { return robot.GetBatteryData()[0] == 71 + pass; }, "Battery callback missing");
+                      for (auto v : robot.GetBatteryData()) append(out, v);
+          
+                      drdds::msg::Steer steer;
+                      steer.data.x = 0.125f * (pass + 1); steer.data.y = -0.25f; steer.data.yaw = 0.375f;
+                      steer_pub->publish(steer);
+                      wait([&] { return input.GetUserCommand()->forward_vel_scale == steer.data.x; }, "Steer callback missing");
+                      const auto* command = input.GetUserCommand();
+                      require(command->side_vel_scale == steer.data.y && command->turnning_vel_scale == steer.data.yaw,
+                              "Steer axis mapping changed");
+                      append(out, command->forward_vel_scale); append(out, command->side_vel_scale); append(out, command->turnning_vel_scale);
+          
+                      MatXf target(16, 5);
+                      for (int i = 0; i < 16; ++i) {
+                          target(i, 0) = 111.25f + pass + i;
+                          target(i, 1) = 0.01f * i;
+                          target(i, 2) = 2.25f + i;
+                          target(i, 3) = -0.05f * i;
+                          target(i, 4) = 0.125f * i;
+                      }
+                      auto count = commands.size();
+                      robot.SetJointCommand(target);
+                      wait([&] { return commands.size() > count; }, "Outgoing command missing");
+                      const auto& got = commands.back();
+                      append(out, got.header.frame_id); append(out, got.header.stamp.sec); append(out, got.header.stamp.nanosec);
+                      for (int i = 0; i < 16; ++i) {
+                          const auto& j = got.data.joints_data[i];
+                          require(j.kp == (i % 4 == 3 ? 0 : target(i, 0)) && j.kd == target(i, 2), "Outgoing gains changed");
+                          require(j.control_word == kIndexMotorControl, "Outgoing control word changed");
+                          append(out, j.position); append(out, j.velocity); append(out, j.torque);
+                          append(out, j.kp); append(out, j.kd); append(out, j.control_word);
+                      }
+                  }
+                  const char* keys[] = {"G20_KEY_L1", "G12_KEY_A", "G20_KEY_R1", "G12_KEY_D"};
+                  const RobotMotionState states[] = {RobotMotionState::WaitingForStand, RobotMotionState::StandingUp,
+                                                    RobotMotionState::RLControlMode, RobotMotionState::LieDown};
+                  const RobotMotionState expected[] = {RobotMotionState::StandingUp, RobotMotionState::RLControlMode,
+                                                      RobotMotionState::LieDown, RobotMotionState::JointDamping};
+                  for (int i = 0; i < 4; ++i) {
+                      feedback.UpdateCurrentState(static_cast<int>(states[i]));
+                      input.GetUserCommand()->target_mode = 255;
+                      std_msgs::msg::String key; key.data = keys[i]; key_pub->publish(key);
+                      wait([&] { return input.GetUserCommand()->target_mode == static_cast<uint8_t>(expected[i]); }, "Key transition changed");
+                      append(out, input.GetUserCommand()->target_mode);
+                  }
+                  input.Stop();
+                  const auto* command = input.GetUserCommand();
+                  require(command->forward_vel_scale == 0 && command->side_vel_scale == 0 && command->turnning_vel_scale == 0,
+                          "Stop did not clear axes");
+                  append(out, command->forward_vel_scale); append(out, command->side_vel_scale); append(out, command->turnning_vel_scale);
+                  executor.remove_node(peer); executor.remove_node(robot.get_node());
+              }
+              rclcpp::shutdown();
+              std::cout << "S10_LOCALHOST_LOOPBACK_OK" << std::endl;
+              return 0;
+          }
+          S10_PAYLOAD_10c9d56c68c8
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
@@ -2063,7 +2583,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/s10-policy-results
           python3 -B /tmp/s10-tools/verify_policy.py "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy/third_party/onnxruntime/arm/lib/libonnxruntime.so" | tee /tmp/s10-policy-results/policy.json
-      - name: Profile candidate compiler phases
+      - name: Build candidate for isolated ROS regression
         if: ${{ !inputs.run_builds }}
         run: |
           set -euo pipefail
@@ -2074,7 +2594,7 @@ jobs:
           set +u
           source /opt/ros/humble/setup.bash
           set -u
-          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DCMAKE_CXX_FLAGS=-ftime-report
+          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DS10_SERIALIZED_DDS=ON
       - name: Inspect compiled main symbols
         if: ${{ !inputs.run_builds }}
         run: |
@@ -2106,15 +2626,27 @@ jobs:
           print(json.dumps({'scope': 'Static object symbol sizes, not compiler CPU timings or runtime latency. Name marker categories overlap.', 'objects': reports}, indent=2))
           print('END_MAIN_SYMBOL_REPORT')
           S10_SYMBOLS
+      - name: Validate six SDK topics on isolated localhost graph
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          set +u
+          source /opt/ros/humble/setup.bash
+          source /tmp/s10-profile/install/local_setup.bash
+          set -u
+          python3 -B /tmp/s10-tools/verify_ros.py "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy" /tmp/s10-profile/src/S10_sdk_deploy /tmp/s10-ros-results
       - name: Print retained measurement evidence
         if: always()
         run: |
           python3 - <<'PYREPORT'
           from pathlib import Path
-          root = Path('/tmp/s10-results')
-          for p in sorted(root.rglob('*')):
-              if p.is_file() and p.suffix in ('.log', '.json', '.diff'):
-                  print('\nBEGIN '+str(p.relative_to(root)))
-                  print(p.read_text(errors='replace'))
-                  print('END '+str(p.relative_to(root)))
+          import base64
+          for root in (Path('/tmp/s10-results'), Path('/tmp/s10-ros-results')):
+              prefix = 'ros/' if root.name == 's10-ros-results' else ''
+              for p in sorted(root.rglob('*')):
+                  if p.is_file() and p.suffix in ('.log', '.json', '.diff', '.bin'):
+                      name = prefix + str(p.relative_to(root)) + ('.b64' if p.suffix == '.bin' else '')
+                      print('\nBEGIN '+name)
+                      print(base64.b64encode(p.read_bytes()).decode() if p.suffix == '.bin' else p.read_text(errors='replace'))
+                      print('END '+name)
           PYREPORT
