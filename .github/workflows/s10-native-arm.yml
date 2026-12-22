@@ -1,6 +1,11 @@
 name: S10 native ARM build comparison
 on:
   workflow_dispatch:
+    inputs:
+      run_builds:
+        description: Repeat the three paired complete builds
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -541,10 +546,245 @@ jobs:
           +  endforeach()
           +endfunction()
           S10_PAYLOAD_bd39c50c2e46
+          cat > /tmp/s10-tools/verify_policy.py <<'S10_PAYLOAD_1f4ae889b45e'
+          """Run the upstream S10 policy against synthetic input, without ROS or hardware."""
+          import argparse
+          import hashlib
+          import json
+          import math
+          import os
+          import platform
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+          from s10_fixture import (BASE, GAINS, HERE, MODEL, MODEL_SHA256, PATCHES, RUNNER,
+                                   SDK, apply_in_copy, digest, edit_fixture)
+
+          STEPS = 153
+          FRAME = struct.Struct("=80f")
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+
+
+          def compare(ref, trial, adjusted):
+              require(len(ref) == len(trial) == 2 * STEPS * FRAME.size, "Unexpected trace size")
+              require(ref == trial, "Baseline and candidate action bytes differ")
+              kp = (79.0 if adjusted else 80.0, 80.0, 80.0, 0.0)
+              kd = (2.125 if adjusted else 2.0, 2.0, 2.0, 0.8)
+              for n, frame in enumerate(FRAME.iter_unpack(trial)):
+                  step = n % STEPS
+                  require(all(math.isfinite(x) for x in frame), "Non-finite action")
+                  p_scale = 0.2 + 0.8 * step / 150 if step < 150 else 1.0
+                  d_scale = 1.5 if step < 150 else 1.0
+                  for i in range(16):
+                      for pos, target in ((i, kp[i % 4] * p_scale), (16 + i, kd[i % 4] * d_scale)):
+                          require(math.isclose(frame[pos], target, rel_tol=2e-7, abs_tol=1e-7),
+                                  f"Unexpected gain at frame {n}, field {pos}")
+              require(ref[:STEPS * FRAME.size] != ref[STEPS * FRAME.size:], "Identical scenarios")
+              return hashlib.sha256(trial).hexdigest()
+
+
+          def check_delta(default, changed):
+              indices = {0, 4, 8, 12, 16, 20, 24, 28}
+              for n, (old, new) in enumerate(zip(FRAME.iter_unpack(default), FRAME.iter_unpack(changed))):
+                  different = {j for j, pair in enumerate(zip(old, new)) if pair[0] != pair[1]}
+                  require(different == indices, f"Unexpected changed fields at frame {n}: {different}")
+
+
+          def setup(args, root, candidate):
+              sdk = root / SDK
+              files = (RUNNER, SDK / "CMakeLists.txt", SDK / "run_policy/policy_runner_base.hpp",
+                       SDK / "include/types/common_types.h", SDK / "include/types/custom_types.h",
+                       SDK / "include/utils/basic_function.hpp")
+              for rel in files:
+                  (root / rel).parent.mkdir(exist_ok=True, parents=True)
+                  shutil.copyfile(args.repo / rel, root / rel)
+              if candidate:
+                  apply_in_copy(root, PATCHES[:1])
+              if sys.platform == "darwin":
+                  # Only these two unused includes in common_types.h are Linux-specific.
+                  header = sdk / "include/types/common_types.h"
+                  content = header.read_text()
+                  for name in ("timerfd", "epoll"):
+                      line = f"#include <sys/{name}.h>\n"
+                      require(content.count(line) == 1, "Unexpected Linux includes")
+                      content = content.replace(line, "")
+                  header.write_text(content)
+              shutil.copyfile(HERE / "policy_probe.cpp", root / "probe.cpp")
+              (root / "eigen").symlink_to(args.eigen, target_is_directory=True)
+              (root / "ort").symlink_to(args.ort_headers, target_is_directory=True)
+              (root / "native").mkdir()
+              for name in {args.runtime.name, "libonnxruntime.1.dylib", "libonnxruntime.so.1",
+                           "libonnxruntime.so"}:
+                  (root / "native" / name).symlink_to(args.runtime)
+              (root / "library").symlink_to(args.runtime)
+              (root / "Makefile").write_text(
+                  "CXXFLAGS = -std=c++17 -O2 -MMD -MP\n"
+                  "CPPFLAGS = -Iort -Ieigen -Isrc/S10_sdk_deploy/run_policy "
+                  "-Isrc/S10_sdk_deploy/include/types -Isrc/S10_sdk_deploy/include/utils\n"
+                  "OBJECTS = probe.o" + (" gains.o" if candidate else "") + "\n"
+                  "probe: $(OBJECTS)\n"
+                  '\t$(CXX) $^ ./library -Wl,-rpath,"$(CURDIR)/native" -o $@\n'
+                  "probe.o: probe.cpp\n"
+                  "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@\n"
+                  "gains.o: " + str(GAINS) + "\n"
+                  "\t$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@\n"
+                  "-include $(OBJECTS:.o=.d)\n")
+
+
+          def measure(args, scratch, candidate):
+              root = scratch / ("candidate" if candidate else "baseline")
+              setup(args, root, candidate)
+              env = dict(os.environ, CCACHE_DISABLE="1", MAKEFLAGS="")
+              traces, stats = [], {}
+              for changed in (False, True):
+                  if changed:
+                      time.sleep(1.05)
+                      edit_fixture(root, candidate)
+                  start = time.perf_counter()
+                  proc = subprocess.run(["make", "-j1"], env=env, cwd=root, text=True,
+                                        stdout=subprocess.PIPE, check=True)
+                  seconds = time.perf_counter() - start
+                  objects = {p.name: p.stat().st_mtime_ns for p in root.glob("*.o")}
+                  if changed:
+                      expected = "gains.o" if candidate else "probe.o"
+                      require(old.keys() == objects.keys() and
+                              {k for k in objects if old[k] != objects[k]} == {expected},
+                              "Unexpected incremental build")
+                      require(old_exe != digest(root / "probe"), "Executable unchanged")
+                  else:
+                      old, old_exe = objects, digest(root / "probe")
+                  stats["incremental" if changed else "clean"] = {
+                      "seconds": round(seconds, 5),
+                      "compiled": [line.split(" -c ")[1].split(" -o ")[0]
+                                   for line in proc.stdout.splitlines() if " -c " in line],
+                  }
+                  out = root / "trace.bin"
+                  if out.exists():
+                      out.unlink()
+                  version = subprocess.check_output(["./probe", args.repo / MODEL, out], cwd=root,
+                                                    text=True, timeout=60).strip()
+                  traces.append(out.read_bytes())
+              stats["runtime_reported"] = version
+              return traces, stats
+
+
+          def run(args):
+              args.repo = args.repo.resolve()
+              args.runtime = args.runtime.resolve()
+              third = args.repo / SDK / "third_party"
+              args.eigen = (args.eigen or third / "eigen").resolve()
+              args.ort_headers = (args.ort_headers or third / "onnxruntime/arm/include").resolve()
+              require(digest(args.repo / MODEL) == MODEL_SHA256, "Unexpected policy model")
+              report = {
+                  "scope": "Offline policy only. No ROS node, colcon, simulation, controller or robot.",
+                  "baseline_ref": BASE, "model_sha256": MODEL_SHA256,
+                  "runtime_library_sha256": digest(args.runtime),
+                  "platform": [sys.platform, platform.machine()],
+                  "compiler": subprocess.check_output([os.getenv("CXX", "c++"), "--version"],
+                                                      text=True).splitlines()[0],
+                  "compiler_flags": "-std=c++17 -O2 -MMD -MP, make -j1, CCACHE_DISABLE=1",
+                  "darwin_omits_unused_timerfd_and_epoll_in_copy": sys.platform == "darwin",
+                  "darwin_clock_id_overload_in_probe": sys.platform == "darwin",
+                  "frames_per_variant": 2 * STEPS, "floats_per_frame": 80,
+                  "sha256": {p.name: digest(p) for p in (HERE / "policy_probe.cpp", PATCHES[0],
+                             HERE / "s10_fixture.py", Path(__file__), args.repo / RUNNER,
+                             args.ort_headers / "onnxruntime_c_api.h")},
+              }
+              with tempfile.TemporaryDirectory() as work:
+                  base, report["baseline"] = measure(args, Path(work), False)
+                  variant, report["candidate"] = measure(args, Path(work), True)
+                  report["default_matching_trace_sha256"] = compare(base[0], variant[0], False)
+                  report["edited_matching_trace_sha256"] = compare(base[1], variant[1], True)
+                  check_delta(*variant)
+                  report["expected_gain_changes_per_frame"] = 8
+                  report["identical_floats_per_comparison"] = len(variant[0]) // 4
+              print(json.dumps(report, indent=2))
+
+
+          if __name__ == "__main__":
+              parser = argparse.ArgumentParser(description=__doc__)
+              parser.add_argument("repo", type=Path, help="upstream source checkout")
+              parser.add_argument("runtime", type=Path, help="native libonnxruntime shared library")
+              parser.add_argument("--eigen", type=Path)
+              parser.add_argument("--ort-headers", type=Path)
+              run(parser.parse_args())
+          S10_PAYLOAD_1f4ae889b45e
+          cat > /tmp/s10-tools/policy_probe.cpp <<'S10_PAYLOAD_2477b5a850be'
+          // Offline policy regression. No ROS nodes, hardware interfaces, state machine or network.
+          #include <cmath>
+          #include <fstream>
+          #include <iostream>
+          #ifdef __APPLE__
+          #include <time.h>
+          // The runner's unused time helper passes Linux's integer clock ID 1.
+          // Darwin requires an enum. Keep this overload local to the test executable.
+          inline int clock_gettime(int id, timespec* ts) {
+              return id == 1 ? ::clock_gettime(CLOCK_MONOTONIC, ts) : -1;
+          }
+          #endif
+          #include "s10_policy_runner.hpp"
+
+          int main(int argc, char** argv) {
+              if (argc != 3) return 2;
+              std::ofstream out(argv[2], std::ios::binary);
+              out.exceptions(std::ios::badbit | std::ios::failbit);
+              S10PolicyRunner policy("offline", argv[1]);
+              types::RobotBasicState input;
+              types::UserCommand command{};
+              for (int pass = 0; pass < 2; ++pass) {
+                  policy.OnEnter();
+                  for (int step = 0; step < 153; ++step) {
+                      // These are synthetic tensors. No commands leave this process.
+                      const float t = 0.02f * static_cast<float>(step + 1);
+                      if (pass) {
+                          input.base_omega << 0.01f * std::sin(t), 0.025f, -0.018f;
+                          input.base_rot_mat = RpyToRm(types::Vec3f(0.04f, -0.02f, 0.0f));
+                          command.forward_vel_scale = 0.05f * std::cos(t);
+                          for (int i = 0; i < 16; ++i) {
+                              input.joint_pos[i] = 0.01f * std::sin(t + i);
+                              input.joint_vel[i] = 0.02f * std::cos(t + i);
+                          }
+                      }
+                      auto action = policy.getRobotAction(input, command);
+                      for (const auto* field : {&action.kp, &action.kd, &action.goal_joint_pos,
+                                                &action.goal_joint_vel, &action.tau_ff}) {
+                          if (field->size() != 16 || !field->allFinite()) return 3;
+                          out.write(reinterpret_cast<const char*>(field->data()), 16 * sizeof(float));
+                      }
+                  }
+              }
+              out.close();
+              std::cout << OrtGetApiBase()->GetVersionString() << "\n";
+          }
+          S10_PAYLOAD_2477b5a850be
       - name: Compare clean and equivalent gain edits
+        if: ${{ inputs.run_builds }}
         run: |
           source /opt/ros/humble/setup.bash
           python3 -B /tmp/s10-tools/benchmark_colcon.py "$GITHUB_WORKSPACE/sdk" /tmp/s10-results --jobs 2 --rounds 3
+      - name: Validate original ONNX policy and gain edits
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/s10-policy-results
+          python3 -B /tmp/s10-tools/verify_policy.py "$GITHUB_WORKSPACE/sdk" "$GITHUB_WORKSPACE/sdk/src/S10_sdk_deploy/third_party/onnxruntime/arm/lib/libonnxruntime.so" | tee /tmp/s10-policy-results/policy.json
+      - name: Profile candidate compiler phases
+        if: ${{ !inputs.run_builds }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/s10-profile
+          cd /tmp/s10-profile
+          git -C "$GITHUB_WORKSPACE/sdk" archive aebe93a7db39ecfec01af40ba269b8456b733d94 src/drdds src/S10_sdk_deploy | tar -xf -
+          git apply --whitespace=error-all /tmp/s10-tools/s10-incremental.patch /tmp/s10-tools/drdds-batch.patch
+          source /opt/ros/humble/setup.bash
+          CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DCMAKE_CXX_FLAGS=-ftime-report
       - name: Print retained measurement evidence
         if: always()
         run: |
