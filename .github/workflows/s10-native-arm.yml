@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       run_builds:
-        description: Repeat the three paired complete builds
+        description: Repeat paired builds and policy regression
         type: boolean
         default: false
 permissions:
@@ -771,6 +771,7 @@ jobs:
           source /opt/ros/humble/setup.bash
           python3 -B /tmp/s10-tools/benchmark_colcon.py "$GITHUB_WORKSPACE/sdk" /tmp/s10-results --jobs 2 --rounds 3
       - name: Validate original ONNX policy and gain edits
+        if: ${{ inputs.run_builds }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-policy-results
@@ -783,7 +784,9 @@ jobs:
           cd /tmp/s10-profile
           git -C "$GITHUB_WORKSPACE/sdk" archive aebe93a7db39ecfec01af40ba269b8456b733d94 src/drdds src/S10_sdk_deploy | tar -xf -
           git apply --whitespace=error-all /tmp/s10-tools/s10-incremental.patch /tmp/s10-tools/drdds-batch.patch
+          set +u
           source /opt/ros/humble/setup.bash
+          set -u
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DCMAKE_CXX_FLAGS=-ftime-report
       - name: Print retained measurement evidence
         if: always()
