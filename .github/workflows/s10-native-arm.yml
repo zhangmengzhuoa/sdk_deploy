@@ -2075,6 +2075,37 @@ jobs:
           source /opt/ros/humble/setup.bash
           set -u
           CCACHE_DISABLE=1 MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon build --executor sequential --packages-up-to s10_sdk_deploy --event-handlers console_direct+ --cmake-args -DBUILD_PLATFORM=arm -DDRDDS_BATCH_GENERATED=ON -DCMAKE_CXX_FLAGS=-ftime-report
+      - name: Inspect compiled main symbols
+        if: ${{ !inputs.run_builds }}
+        run: |
+          python3 - <<'S10_SYMBOLS'
+          import json, re, subprocess
+          from pathlib import Path
+          root = Path('/tmp/s10-profile/build/s10_sdk_deploy/CMakeFiles/rl_deploy.dir')
+          reports = []
+          for rel in ('main.cpp.o', 'run_policy/s10_policy_runner.cpp.o', 'interface/user_command/gamepad_interface.cpp.o'):
+              obj = root / rel
+              text = subprocess.check_output(['nm', '--print-size', '--size-sort', '--demangle', str(obj)], text=True)
+              symbols = []
+              for line in text.splitlines():
+                  match = re.match(r'^([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([A-Za-z])\s+(.+)$', line)
+                  if match and match[3] in 'TtWw':
+                      symbols.append({'bytes': int(match[2], 16), 'kind': match[3], 'name': match[4]})
+              symbols.sort(key=lambda item: item['bytes'], reverse=True)
+              mentions = {}
+              for marker in ('rclcpp::', 'Eigen::', 'Ort::', 'DdsInterface', 'DdsCommandInterface', 'QwStateMachine', 'nlohmann::'):
+                  found = [item for item in symbols if marker in item['name']]
+                  mentions[marker] = {'count': len(found), 'bytes': sum(item['bytes'] for item in found)}
+              top = []
+              for item in symbols[:25]:
+                  top.append({'bytes': item['bytes'], 'kind': item['kind'], 'name': item['name'][:600], 'name_truncated': len(item['name']) > 600})
+              reports.append({'object': rel, 'object_size_bytes': obj.stat().st_size,
+                              'defined_text_symbol_count': len(symbols), 'defined_text_symbol_bytes': sum(item['bytes'] for item in symbols),
+                              'name_mentions': mentions, 'largest_defined_text_symbols': top})
+          print('BEGIN_MAIN_SYMBOL_REPORT')
+          print(json.dumps({'scope': 'Static object symbol sizes, not compiler CPU timings or runtime latency. Name marker categories overlap.', 'objects': reports}, indent=2))
+          print('END_MAIN_SYMBOL_REPORT')
+          S10_SYMBOLS
       - name: Print retained measurement evidence
         if: always()
         run: |
