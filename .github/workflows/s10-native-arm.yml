@@ -36,7 +36,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/s10-tools
-          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_3de9225ed5bf'
+          cat > /tmp/s10-tools/benchmark_colcon.py <<'S10_PAYLOAD_a3809a4b8f40'
           """Measure clean and edited S10 colcon builds in disposable Linux workspaces.
           
           No robot process, ROS node or model execution. Works on the pinned Git tree only.
@@ -221,6 +221,13 @@ jobs:
                   require(len(full_users) == 1 and full_users[0].endswith("interface/user_command/gamepad_interface.cpp.o.d"),
                           f"Unexpected full JSON dependencies: {full_users}")
               write(logs / (phase + "-json-dependencies.json"), dependency_report)
+              # PCH creation is in invoke()'s measured clean build. Only inspect afterward.
+              pch = {}
+              for path in sorted((work / "build").rglob("*.gch")):
+                  if path.is_file():
+                      info = path.stat()
+                      pch[str(path.relative_to(work))] = [info.st_mtime_ns, info.st_size, digest(path)]
+              write(logs / (phase + "-pch.json"), pch)
               install = work / "install"
               exe = install / PACKAGE / "lib" / PACKAGE / "rl_deploy"
               check_elf(exe, target)
@@ -284,6 +291,13 @@ jobs:
                   (logs / "gains.diff").write_text(edit_fixture(work, candidate), encoding="utf-8")
                   incremental = invoke(work, env, cmd, logs, "incremental")
                   second, new = inspect_build(work, logs, "incremental", target)
+                  old_pch = json.loads((logs / "clean-pch.json").read_text())
+                  new_pch = json.loads((logs / "incremental-pch.json").read_text())
+                  require(old_pch == new_pch, "Gain edit unexpectedly rebuilt a precompiled header")
+                  if candidate:
+                      require(old_pch, "Candidate must build its own PCH in the measured clean phase")
+                  else:
+                      require(not old_pch, "Unexpected PCH in original baseline")
                   require(first["rl_deploy_sha256"] != second["rl_deploy_sha256"],
                           "Installed rl_deploy did not change after gain edit")
                   for key in ("libraries", "interfaces"):
@@ -353,8 +367,8 @@ jobs:
                   main(parser.parse_args())
               except (OSError, RuntimeError, subprocess.CalledProcessError, ValueError, tarfile.TarError) as exc:
                   sys.exit(f"Benchmark incomplete: {exc}")
-          S10_PAYLOAD_3de9225ed5bf
-          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_900d4f01a389'
+          S10_PAYLOAD_a3809a4b8f40
+          cat > /tmp/s10-tools/s10_fixture.py <<'S10_PAYLOAD_3a0b7c5586d6'
           """Reproduce the same temporary gain edit in both isolated S10 builds."""
           import difflib
           import hashlib
@@ -371,7 +385,7 @@ jobs:
           PATCHES = [HERE / "s10-incremental.patch", HERE / "drdds-batch.patch",
                      HERE / "gamepad-out-of-line.patch", HERE / "policy-out-of-line.patch",
                      HERE / "serialized-dds.patch", HERE / "json-forward.patch",
-                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch"]
+                     HERE / "unused-json-include.patch", HERE / "build-pipeline.patch", HERE / "cold-factory-bridge.patch", HERE / "core-priority.patch", HERE / "fresh-core-pch.patch"]
           
           
           def digest(path):
@@ -410,7 +424,7 @@ jobs:
               path.write_text(new, encoding="utf-8")
               return "".join(difflib.unified_diff(old.splitlines(True), new.splitlines(True),
                                                   "a/" + str(name), "b/" + str(name)))
-          S10_PAYLOAD_900d4f01a389
+          S10_PAYLOAD_3a0b7c5586d6
           cat > /tmp/s10-tools/s10-incremental.patch <<'S10_PAYLOAD_82a2ff8ba816'
           diff --git a/src/S10_sdk_deploy/CMakeLists.txt b/src/S10_sdk_deploy/CMakeLists.txt
           --- a/src/S10_sdk_deploy/CMakeLists.txt
@@ -2292,7 +2306,7 @@ jobs:
           +
           +}  // namespace s10_dds
           S10_PAYLOAD_0536519409b1
-          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_7087381d1d7d'
+          cat > /tmp/s10-tools/verify_ros.py <<'S10_PAYLOAD_2c3a3f1c3c29'
           """Build original and adapted interfaces, then exercise six localhost DDS topics.
           
           Run only in the isolated cloud Humble fixture. The upstream constructors publish
@@ -2330,6 +2344,9 @@ jobs:
             target_compile_definitions(loopback PRIVATE S10_SERIALIZED_DDS)
           endif()
           ament_target_dependencies(loopback rclcpp drdds std_msgs)
+          if(EXISTS "${S10_SOURCE}/include/utils/s10_core_pch.hpp")
+            target_precompile_headers(loopback PRIVATE "${S10_SOURCE}/include/utils/s10_core_pch.hpp")
+          endif()
           '''
           
           
@@ -2402,7 +2419,7 @@ jobs:
               parser.add_argument("candidate", type=lambda x: Path(x).resolve())
               parser.add_argument("out", type=lambda x: Path(x).resolve())
               run(parser.parse_args())
-          S10_PAYLOAD_7087381d1d7d
+          S10_PAYLOAD_2c3a3f1c3c29
           cat > /tmp/s10-tools/ros_loopback.cpp <<'S10_PAYLOAD_10c9d56c68c8'
           // Synthetic localhost-only DDS regression. Never starts a state machine or robot.
           #include "common_types.h"
@@ -3127,6 +3144,34 @@ jobs:
            if(S10_PIPELINE_BUILD)
              ament_package(CONFIG_EXTRAS "cmake/s10_core-config.cmake")
           S10_PAYLOAD_4a9b2fa4302c
+          cat > /tmp/s10-tools/fresh-core-pch.patch <<'S10_PAYLOAD_322176e75698'
+          diff --git a/src/drdds/cmake/s10_core.cmake b/src/drdds/cmake/s10_core.cmake
+          --- a/src/drdds/cmake/s10_core.cmake
+          +++ b/src/drdds/cmake/s10_core.cmake
+          @@ -35,6 +35,13 @@
+             "${CMAKE_CURRENT_BINARY_DIR}/rosidl_generator_cpp"
+           )
+           ament_target_dependencies(s10_build_core rclcpp std_msgs geometry_msgs sensor_msgs)
+          +# This PCH is generated inside this same clean, measured build; never imported.
+          +if(NOT CMAKE_VERSION VERSION_LESS 3.16)
+          +  target_precompile_headers(s10_build_core PRIVATE
+          +    "${S10_ROOT}/include/utils/s10_core_pch.hpp")
+          +  set_source_files_properties("${S10_ROOT}/run_policy/s10_policy_gains.cpp"
+          +    ${S10_GAMEPAD_SOURCES} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+          +endif()
+           # Only C++ headers gate SDK compilation. Every typesupport target still builds.
+           add_dependencies(s10_build_core ${PROJECT_NAME}__rosidl_generator_cpp)
+           install(TARGETS s10_build_core EXPORT s10_core_targets ARCHIVE DESTINATION lib)
+          diff --git a/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp b/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp
+          new file mode 100644
+          --- /dev/null
+          +++ b/src/S10_sdk_deploy/include/utils/s10_core_pch.hpp
+          @@ -0,0 +1,4 @@
+          +// Build-only header aggregate. BSD-3-Clause; see repository LICENSE.
+          +#pragma once
+          +#include <Eigen/Dense>
+          +#include <rclcpp/rclcpp.hpp>
+          S10_PAYLOAD_322176e75698
       - name: Compare clean and equivalent gain edits
         if: ${{ inputs.run_builds }}
         run: |
